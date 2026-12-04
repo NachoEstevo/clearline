@@ -255,7 +255,7 @@ func checkSuspenseAndBatches(ctx context.Context, tx pgx.Tx) (int64, string, err
 		open_items AS (
 			SELECT
 				currency,
-				COALESCE(SUM(remaining_amount_minor::numeric), 0) AS item_sum
+				COALESCE(SUM(CASE WHEN direction = 'DEBIT' THEN remaining_amount_minor::numeric ELSE -(remaining_amount_minor::numeric) END), 0) AS item_sum
 			FROM public.suspense_items
 			WHERE status IN ('OPEN', 'INVESTIGATING')
 			GROUP BY currency
@@ -280,7 +280,7 @@ func checkSuspenseAndBatches(ctx context.Context, tx pgx.Tx) (int64, string, err
 		SELECT COUNT(*)
 		FROM public.clearing_batches
 		WHERE status = 'FINALIZED'
-		  AND posted_net_settlement_minor <> declared_net_settlement_minor
+		  AND (posted_net_settlement_minor + excluded_net_settlement_minor) <> declared_net_settlement_minor
 	`).Scan(&batchViolations)
 	if err != nil {
 		return 0, "", err
