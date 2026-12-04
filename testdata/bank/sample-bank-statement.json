@@ -1,0 +1,19 @@
+{
+  "statement_id": "FBO-STMT-2026-12-04",
+  "sponsor_bank": "COLUMN_TEST_BANK",
+  "fbo_account_code": "1010:FBO_CASH:USD",
+  "currency": "USD",
+  "value_date": "2026-12-04",
+  "movements": [
+    {
+      "movement_id": "BNK-WIRE-9001",
+      "wire_reference": "VISA-WIRE-20261204-001",
+      "direction": "DEBIT",
+      "amount_minor": "50423",
+      "currency": "USD",
+      "value_date": "2026-12-04",
+      "counterparty": "VISA_SETTLEMENT_CLEARING",
+      "description": "Daily net Visa settlement debit (principal $513.50 less $9.27 issuer interchange)"
+    }
+  ]
+}

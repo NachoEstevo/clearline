@@ -1,0 +1,16 @@
+{
+  "advice_id": "VISA-ADV-2026-12-04-USD",
+  "network": "VISA",
+  "batch_id": "VISA-2026-12-04-001",
+  "value_date": "2026-12-04",
+  "settlement_currency": "USD",
+  "record_count": 6,
+  "gross_presentments_minor": "53850",
+  "gross_refunds_minor": "2500",
+  "net_principal_minor": "51350",
+  "net_interchange_minor": "-927",
+  "net_scheme_fees_minor": "0",
+  "net_settlement_wire_minor": "50423",
+  "direction": "OUTBOUND_FROM_FBO",
+  "wire_reference": "VISA-WIRE-20261204-001"
+}

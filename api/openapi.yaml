@@ -1,0 +1,415 @@
+openapi: 3.1.0
+info:
+  title: Clearline Core Issuing, Ledger & Reconciliation API
+  version: 0.1.0
+  description: >
+    Multi-currency corporate card issuing, real-time authorization, sealed
+    double-entry ledger, resumable T+1 clearing, 3-way reconciliation, and
+    transactional outbox webhook control plane. All monetary amounts are
+    represented as string-encoded integer minor units (ISO-4217).
+servers:
+  - url: http://localhost:8080
+    description: Local issuer API
+
+paths:
+  /healthz:
+    get:
+      summary: Liveness and PostgreSQL pool health check
+      responses:
+        "200":
+          description: Service healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, db]
+                properties:
+                  status:
+                    type: string
+                    example: ok
+                  db:
+                    type: string
+                    example: connected
+
+  /v1/authorizations:
+    post:
+      summary: Authorize or decline a simulated card presentment in real time
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema:
+            type: string
+          description: Client/gateway HTTP idempotency key scoped by (org_id, endpoint, key).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthorizationRequest"
+      responses:
+        "200":
+          description: Canonical authorization decision (APPROVED or DECLINED, committed idempotently)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthorizationResponse"
+        "409":
+          description: Concurrent in-flight request holds the advisory lock for this Idempotency-Key
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Idempotency-Key reused with mutated canonical payload SHA-256
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/clearing/batches:
+    post:
+      summary: Ingest or resume a card network clearing batch (idempotent and resumable by file_sha256)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClearingBatchRequest"
+      responses:
+        "200":
+          description: Batch staged, resumed, or already finalized; returns reconciliation summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClearingBatchSummary"
+        "422":
+          description: Batch failed pre-gate control-total verification (quarantined with zero postings)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/reconciliation/breaks:
+    get:
+      summary: List reconciliation breaks and open suspense items
+      parameters:
+        - in: query
+          name: status
+          required: false
+          schema:
+            type: string
+            enum: [OPEN, INVESTIGATING, RESOLVED_POSTED, RESOLVED_CHARGEBACK, RESOLVED_WRITEOFF, DISMISSED]
+      responses:
+        "200":
+          description: List of reconciliation breaks
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ReconciliationBreak"
+
+  /v1/reconciliation/breaks/{id}/resolve:
+    post:
+      summary: Resolve an open suspense item with an optimistic-locked compensating journal entry
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResolveBreakRequest"
+      responses:
+        "200":
+          description: Break resolved and compensating journal posted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReconciliationBreak"
+        "409":
+          description: Optimistic version conflict or concurrent resolution in flight
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/invariants/verify:
+    post:
+      summary: Execute all 6 REPEATABLE READ READ ONLY global SQL invariant proofs
+      responses:
+        "200":
+          description: Atomic snapshot verification report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InvariantAuditReport"
+
+  /v1/webhooks/deliveries/{id}/replay:
+    post:
+      summary: Re-enqueue a DLQ or failed webhook delivery preserving the exact event_id and payload
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "202":
+          description: Delivery re-queued with fresh timestamp/signature and original event_id
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [delivery_id, status]
+                properties:
+                  delivery_id:
+                    type: string
+                    format: uuid
+                  status:
+                    type: string
+                    example: PENDING
+
+components:
+  schemas:
+    MoneyMinorUnits:
+      type: string
+      pattern: "^-?[0-9]+$"
+      description: Signed integer minor units encoded as a decimal string (never JSON float).
+      example: "10000"
+
+    AuthorizationRequest:
+      type: object
+      required:
+        - network
+        - network_auth_id
+        - card_id
+        - merchant_id
+        - mcc
+        - merchant_country
+        - merchant_amount_minor
+        - merchant_currency
+      properties:
+        network:
+          type: string
+          enum: [VISA, MASTERCARD]
+        network_auth_id:
+          type: string
+          example: "vis_0192837465"
+        card_id:
+          type: string
+          format: uuid
+        merchant_id:
+          type: string
+        mcc:
+          type: string
+          pattern: "^[0-9]{4}$"
+          example: "5812"
+        merchant_country:
+          type: string
+          minLength: 2
+          maxLength: 2
+          example: "FR"
+        merchant_amount_minor:
+          $ref: "#/components/schemas/MoneyMinorUnits"
+        merchant_currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          example: "EUR"
+
+    AuthorizationResponse:
+      type: object
+      required:
+        - authorization_id
+        - network_auth_id
+        - decision
+        - response_code
+        - funding_currency
+        - hold_amount_minor
+      properties:
+        authorization_id:
+          type: string
+          format: uuid
+        network_auth_id:
+          type: string
+        decision:
+          type: string
+          enum: [APPROVED, DECLINED]
+        response_code:
+          type: string
+          example: "00"
+        decline_reason:
+          type: string
+          nullable: true
+        funding_account_id:
+          type: string
+          format: uuid
+          nullable: true
+        funding_currency:
+          type: string
+          example: "USD"
+        hold_amount_minor:
+          $ref: "#/components/schemas/MoneyMinorUnits"
+        locked_fx_rate:
+          type: string
+          nullable: true
+          example: "1.10550000"
+
+    ClearingBatchRequest:
+      type: object
+      required:
+        - batch_id
+        - network
+        - settlement_date
+        - settlement_currency
+        - file_sha256
+        - record_count
+        - declared_gross_debits_minor
+        - declared_gross_credits_minor
+        - declared_net_interchange_minor
+        - declared_net_settlement_minor
+        - records
+      properties:
+        batch_id:
+          type: string
+        network:
+          type: string
+          enum: [VISA, MASTERCARD]
+        settlement_date:
+          type: string
+          format: date
+        settlement_currency:
+          type: string
+        file_sha256:
+          type: string
+        record_count:
+          type: integer
+        declared_gross_debits_minor:
+          $ref: "#/components/schemas/MoneyMinorUnits"
+        declared_gross_credits_minor:
+          $ref: "#/components/schemas/MoneyMinorUnits"
+        declared_net_interchange_minor:
+          $ref: "#/components/schemas/MoneyMinorUnits"
+        declared_net_settlement_minor:
+          $ref: "#/components/schemas/MoneyMinorUnits"
+        records:
+          type: array
+          items:
+            type: object
+
+    ClearingBatchSummary:
+      type: object
+      required: [batch_id, status, processed_count, matched_count, breaks_opened]
+      properties:
+        batch_id:
+          type: string
+        status:
+          type: string
+          enum: [STAGED, PROCESSING, FINALIZED, QUARANTINED]
+        processed_count:
+          type: integer
+        matched_count:
+          type: integer
+        breaks_opened:
+          type: integer
+
+    ReconciliationBreak:
+      type: object
+      required: [id, break_code, severity, status, currency, suspense_amount_minor, version]
+      properties:
+        id:
+          type: string
+          format: uuid
+        break_code:
+          type: string
+          enum:
+            - OVER_CAPTURE_TIP
+            - UNMATCHED_FORCED_POST
+            - DUPLICATE_PRESENTMENT
+            - EXPIRED_AUTH_CLEARED
+            - FX_VARIANCE_EXCEEDED
+        severity:
+          type: string
+          enum: [INFO, MEDIUM, HIGH, CRITICAL]
+        status:
+          type: string
+        currency:
+          type: string
+        suspense_amount_minor:
+          $ref: "#/components/schemas/MoneyMinorUnits"
+        version:
+          type: integer
+
+    ResolveBreakRequest:
+      type: object
+      required: [action, expected_version, actor_id, reason_code]
+      properties:
+        action:
+          type: string
+          enum: [POST_TO_CARDHOLDER, FILE_CHARGEBACK, OPS_WRITEOFF, DISMISS]
+        expected_version:
+          type: integer
+        actor_id:
+          type: string
+        reason_code:
+          type: string
+        note:
+          type: string
+
+    InvariantAuditReport:
+      type: object
+      required: [passed, total_checks, checks, verified_at]
+      properties:
+        passed:
+          type: boolean
+        total_checks:
+          type: integer
+          example: 6
+        verified_at:
+          type: string
+          format: date-time
+        checks:
+          type: array
+          items:
+            type: object
+            required: [id, name, passed, delta_minor]
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+              passed:
+                type: boolean
+              delta_minor:
+                $ref: "#/components/schemas/MoneyMinorUnits"
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
