@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -11,6 +10,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/NachoEstevo/clearline/internal/authorization"
+	"github.com/NachoEstevo/clearline/internal/httpapi"
 	"github.com/NachoEstevo/clearline/internal/ledger"
 	"github.com/NachoEstevo/clearline/internal/postgres"
 )
@@ -68,25 +69,9 @@ func runAPI(ctx context.Context, logger *slog.Logger, pools *postgres.Pools) {
 		addr = ":8080"
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		defer cancel()
-
-		if err := pools.Auth.Ping(pingCtx); err != nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unhealthy", "db": err.Error()})
-			return
-		}
-		if err := pools.Worker.Ping(pingCtx); err != nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unhealthy", "db": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "db": "connected"})
-	})
-
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           httpapi.NewHandler(pools, logger),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -118,13 +103,34 @@ func runWorker(ctx context.Context, logger *slog.Logger, pools *postgres.Pools) 
 		logger.Error("worker pool ping failed", "error", err)
 		os.Exit(1)
 	}
-	logger.Info("clearline worker ready (Milestone 3 clearing/outbox workers pending)")
-	<-ctx.Done()
-	logger.Info("shutting down worker")
-}
+	logger.Info("clearline worker ready (hold expiry sweeper active)")
 
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	sweep := func() {
+		sweepCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		released, err := authorization.ExpireStaleHolds(sweepCtx, pools.Worker, 100)
+		if err != nil {
+			if ctx.Err() == nil {
+				logger.Error("hold expiry sweep error", "error", err)
+			}
+			return
+		}
+		if len(released) > 0 {
+			logger.Info("expired stale holds", "count", len(released))
+		}
+	}
+
+	sweep()
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			logger.Info("shutting down worker")
+			return
+		case <-ticker.C:
+			sweep()
+		}
+	}
 }

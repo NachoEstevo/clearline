@@ -320,6 +320,16 @@ func ComputePostedBalanceChecked(policy NormalBalancePolicy, debitTotal, creditT
 	return MinorUnits(bigPosted.Int64()), nil
 }
 
+// CheckedAddMinorUnits computes a + b using big.Int and rejects int64 overflow/underflow.
+func CheckedAddMinorUnits(a, b MinorUnits) (MinorUnits, error) {
+	var sum big.Int
+	sum.Add(big.NewInt(int64(a)), big.NewInt(int64(b)))
+	if sum.Cmp(big.NewInt(math.MinInt64)) < 0 || sum.Cmp(big.NewInt(math.MaxInt64)) > 0 {
+		return 0, fmt.Errorf("addition %d + %d overflows int64", a, b)
+	}
+	return MinorUnits(sum.Int64()), nil
+}
+
 // CheckedSubMinorUnits computes a - b using big.Int and rejects int64 overflow/underflow.
 func CheckedSubMinorUnits(a, b MinorUnits) (MinorUnits, error) {
 	var diff big.Int
