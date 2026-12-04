@@ -169,6 +169,9 @@ func ListCardsByOrg(ctx context.Context, db ledger.DBTX, orgID uuid.UUID) ([]Car
 // using FOR NO KEY UPDATE so it serializes with Authorize without conflicting with
 // FK FOR KEY SHARE checks from card_spend_windows.
 func SetCardStatus(ctx context.Context, pool *pgxpool.Pool, cardID uuid.UUID, status string) error {
+	if status != "ACTIVE" && status != "FROZEN" && status != "CANCELLED" {
+		return fmt.Errorf("%w: status must be ACTIVE, FROZEN, or CANCELLED", ErrInvalidAuthRequest)
+	}
 	return postgres.WithWorkerTx(ctx, pool, func(tx pgx.Tx) error {
 		var existing string
 		err := tx.QueryRow(ctx, `SELECT status FROM public.cards WHERE id = $1 FOR NO KEY UPDATE`, cardID).Scan(&existing)
@@ -177,6 +180,9 @@ func SetCardStatus(ctx context.Context, pool *pgxpool.Pool, cardID uuid.UUID, st
 				return fmt.Errorf("%w: %s", ErrCardNotFound, cardID)
 			}
 			return err
+		}
+		if existing == "CANCELLED" && status != "CANCELLED" {
+			return fmt.Errorf("%w: cancelled card cannot transition to %s", ErrInvalidAuthRequest, status)
 		}
 		_, err = tx.Exec(ctx, `UPDATE public.cards SET status = $2 WHERE id = $1`, cardID, status)
 		return err

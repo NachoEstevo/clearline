@@ -19,6 +19,8 @@ web/node_modules/
 web/.next/
 web/out/
 web/.env*
+web/next-env.d.ts
+web/tsconfig.tsbuildinfo
 
 # IDE / OS
 .vscode/

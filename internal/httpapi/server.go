@@ -304,8 +304,8 @@ func NewHandler(pools *postgres.Pools, logger *slog.Logger) http.Handler {
 			return
 		}
 		nextStatus := strings.ToUpper(strings.TrimSpace(body.Status))
-		if nextStatus != "ACTIVE" && nextStatus != "FROZEN" && nextStatus != "CLOSED" {
-			writeError(w, http.StatusBadRequest, "INVALID_STATUS", "status must be ACTIVE, FROZEN, or CLOSED")
+		if nextStatus != "ACTIVE" && nextStatus != "FROZEN" && nextStatus != "CANCELLED" {
+			writeError(w, http.StatusBadRequest, "INVALID_STATUS", "status must be ACTIVE, FROZEN, or CANCELLED")
 			return
 		}
 		if err := authorization.SetCardStatus(r.Context(), pools.Worker, cardID, nextStatus); err != nil {
