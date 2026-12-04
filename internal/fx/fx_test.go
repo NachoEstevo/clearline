@@ -188,9 +188,14 @@ func TestPriorAllocationTamperAndOverflowGuards(t *testing.T) {
 		t.Fatal("expected rejection of corrupted prior allocation state")
 	}
 
-	// ComputeCustomerRateScaled must handle MaxInt spreadBps in big.Int and report overflow cleanly.
-	if _, err := fx.ComputeCustomerRateScaled(1, math.MaxInt); err == nil {
-		t.Fatal("expected overflow error on mid=1 spreadBps=MaxInt")
+	// ComputeCustomerRateScaled must handle MaxInt spreadBps in big.Int without wrapping negative,
+	// and return ErrFXOverflow when the scaled result exceeds int64.
+	rate, err := fx.ComputeCustomerRateScaled(1, math.MaxInt)
+	if err != nil || rate <= 0 {
+		t.Fatalf("expected positive non-wrapping rate for mid=1 spreadBps=MaxInt, got rate=%d err=%v", rate, err)
+	}
+	if _, err := fx.ComputeCustomerRateScaled(20000, math.MaxInt); err == nil {
+		t.Fatal("expected overflow error on mid=20000 spreadBps=MaxInt")
 	}
 }
 
