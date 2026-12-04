@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
+import { CheckCircle2, AlertCircle, X } from "lucide-react";
 import {
   api,
   type AccountDTO,
@@ -11,10 +12,10 @@ import {
   type InvariantAuditReport,
   type LedgerTransactionDTO,
   type MockReceiptDTO,
+  type ScenarioReportDTO,
   type WebhookDeliveryDTO,
 } from "@/lib/api";
 import { InvariantStrip, type ActiveTab } from "@/components/InvariantStrip";
-import { GuidedDemoStrip } from "@/components/GuidedDemoStrip";
 import { TreasuryPosView } from "@/components/TreasuryPosView";
 import { LedgerTraceView } from "@/components/LedgerTraceView";
 import { ClearingReconView } from "@/components/ClearingReconView";
@@ -37,7 +38,12 @@ export default function OperatorConsolePage() {
   const [deliveries, setDeliveries] = useState<WebhookDeliveryDTO[]>([]);
   const [receipts, setReceipts] = useState<MockReceiptDTO[]>([]);
   const [outageActive, setOutageActive] = useState(false);
+  const [scenarioResults, setScenarioResults] = useState<Record<string, ScenarioReportDTO>>({});
   const [banner, setBanner] = useState<{ msg: string; tone: "ok" | "error" } | null>(null);
+
+  const handleScenarioResult = useCallback((rep: ScenarioReportDTO) => {
+    setScenarioResults((prev) => ({ ...prev, [rep.scenario]: rep }));
+  }, []);
 
   const notify = useCallback((msg: string, tone: "ok" | "error" = "ok") => {
     setBanner({ msg, tone });
@@ -103,7 +109,7 @@ export default function OperatorConsolePage() {
   }, [refreshAll]);
 
   return (
-    <div className="min-h-screen bg-wise-canvas pb-14">
+    <div className="min-h-screen overflow-x-clip bg-wise-canvas pb-20">
       <InvariantStrip
         activeTab={activeTab}
         onTabChange={setActiveTab}
@@ -113,32 +119,37 @@ export default function OperatorConsolePage() {
         onVerify={handleVerify}
         drawerOpen={drawerOpen}
         onToggleDrawer={() => setDrawerOpen((v) => !v)}
-      />
-
-      <GuidedDemoStrip
         cards={cards}
-        onSwitchTab={setActiveTab}
-        onOpenProofDrawer={() => setDrawerOpen(true)}
         onRefreshAll={refreshAll}
+        onScenarioResult={handleScenarioResult}
         onBanner={notify}
       />
 
-      <main className="mx-auto max-w-7xl px-4 pt-6 sm:px-6">
+      <main className="mx-auto max-w-6xl px-5 pt-8 sm:px-8">
         {banner && (
           <div
-            className={`mb-5 flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs font-semibold ${
+            role="status"
+            className={`mb-7 flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-sm font-medium shadow-xs ${
               banner.tone === "error"
-                ? "border-wise-danger bg-wise-danger-bg text-wise-danger"
-                : "border-wise-forest/20 bg-wise-bright/40 text-wise-forest"
+                ? "border-wise-danger/25 bg-wise-danger-bg text-wise-danger"
+                : "border-wise-forest/15 bg-wise-bright/35 text-wise-forest"
             }`}
           >
-            <span className="font-mono">{banner.msg}</span>
+            <div className="flex min-w-0 items-center gap-2.5">
+              {banner.tone === "error" ? (
+                <AlertCircle className="h-4 w-4 shrink-0" />
+              ) : (
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+              )}
+              <span className="truncate">{banner.msg}</span>
+            </div>
             <button
               type="button"
               onClick={() => setBanner(null)}
-              className="rounded-full px-2 py-0.5 text-[11px] hover:bg-black/5"
+              aria-label="Dismiss notification"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-current/70 transition-colors hover:bg-black/5 hover:text-current"
             >
-              Dismiss
+              <X className="h-3.5 w-3.5" />
             </button>
           </div>
         )}
@@ -176,6 +187,8 @@ export default function OperatorConsolePage() {
             deliveries={deliveries}
             receipts={receipts}
             outageActive={outageActive}
+            scenarioResults={scenarioResults}
+            onScenarioResult={handleScenarioResult}
             onRefresh={refreshAll}
             onNotify={notify}
           />

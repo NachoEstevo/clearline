@@ -33,6 +33,20 @@ Two corporate cards tied to the same **\$100.00 USD** (`10000` minor units) oper
 
 ---
 
+## Operator Console Preview
+
+Built with Next.js 15, React 19, Tailwind CSS, and `transitions.dev` micro-interactions over live Clearline API endpoints:
+
+| Multi-Currency Accounts & POS Simulator | T+1 Settlement & 3-Way Break Workbench |
+| :---: | :---: |
+| ![Clearline Accounts Console](docs/screenshots/accounts-console.png) | ![Clearline Settlement & Reconciliation](docs/screenshots/settlement-recon.png) |
+
+| Deterministic Chaos Lab & Outbox Dedup |
+| :---: |
+| ![Clearline Chaos Lab & Outbox](docs/screenshots/chaos-lab.png) |
+
+---
+
 ## 3. Run It Locally
 
 ### Windows (PowerShell)
