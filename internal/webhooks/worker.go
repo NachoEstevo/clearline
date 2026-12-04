@@ -85,6 +85,7 @@ type MockReceiptView struct {
 
 type DeliverOptions struct {
 	Limit                   int
+	EndpointID              *uuid.UUID
 	LeaseDuration           time.Duration
 	MaxAttempts             int
 	CircuitFailureThreshold int
@@ -180,20 +181,42 @@ func RegisterEndpoint(
 // FanOutOutbox claims undispatched outbox_events via SKIP LOCKED and enqueues one
 // idempotent webhook_deliveries row per matching enabled endpoint.
 func FanOutOutbox(ctx context.Context, pool *pgxpool.Pool, limit int) (int, error) {
+	return fanOutOutbox(ctx, pool, nil, limit)
+}
+
+// FanOutOutboxForOrg claims undispatched outbox_events for a single organization_id.
+func FanOutOutboxForOrg(ctx context.Context, pool *pgxpool.Pool, orgID uuid.UUID, limit int) (int, error) {
+	return fanOutOutbox(ctx, pool, &orgID, limit)
+}
+
+func fanOutOutbox(ctx context.Context, pool *pgxpool.Pool, orgFilter *uuid.UUID, limit int) (int, error) {
 	if limit <= 0 {
-		limit = 100
+		limit = 500
 	}
 
 	var fanned int
 	err := postgres.WithWorkerTx(ctx, pool, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT id, organization_id
-			FROM public.outbox_events
-			WHERE dispatched_at IS NULL
-			ORDER BY created_at ASC, id ASC
-			LIMIT $1
-			FOR UPDATE SKIP LOCKED
-		`, limit)
+		var rows pgx.Rows
+		var err error
+		if orgFilter != nil {
+			rows, err = tx.Query(ctx, `
+				SELECT id, organization_id
+				FROM public.outbox_events
+				WHERE dispatched_at IS NULL AND organization_id = $1
+				ORDER BY created_at ASC, id ASC
+				LIMIT $2
+				FOR UPDATE SKIP LOCKED
+			`, *orgFilter, limit)
+		} else {
+			rows, err = tx.Query(ctx, `
+				SELECT id, organization_id
+				FROM public.outbox_events
+				WHERE dispatched_at IS NULL
+				ORDER BY created_at ASC, id ASC
+				LIMIT $1
+				FOR UPDATE SKIP LOCKED
+			`, limit)
+		}
 		if err != nil {
 			return err
 		}
@@ -319,6 +342,7 @@ func DeliverDueBatch(
 				JOIN public.webhook_endpoints we ON we.id = wd.endpoint_id
 				JOIN public.outbox_events oe ON oe.id = wd.outbox_event_id
 				WHERE we.enabled = TRUE
+				  AND ($2::uuid IS NULL OR wd.endpoint_id = $2)
 				  AND (we.circuit_open_until IS NULL OR we.circuit_open_until <= $1)
 				  AND (
 				      (wd.status = 'PENDING' AND wd.next_attempt_at <= $1)
@@ -327,7 +351,7 @@ func DeliverDueBatch(
 				ORDER BY wd.next_attempt_at ASC, wd.id ASC
 				LIMIT 1
 				FOR UPDATE OF wd SKIP LOCKED
-			`, now)
+			`, now, opts.EndpointID)
 
 			err := row.Scan(
 				&item.DeliveryID, &item.OutboxEventID, &item.EndpointID,

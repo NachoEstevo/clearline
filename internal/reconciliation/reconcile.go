@@ -1,6 +1,7 @@
 package reconciliation
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,8 @@ var (
 	ErrInvalidAction       = errors.New("invalid break resolution action")
 	ErrAlreadyResolved     = errors.New("reconciliation break already resolved")
 	ErrConflictingEvidence = errors.New("conflicting settlement advice or bank movement evidence")
+	ErrInvalidEvidence     = errors.New("invalid settlement advice or bank movement evidence")
+	ErrIdempotencyMismatch = errors.New("idempotency key reused with mismatched payload")
 )
 
 type SettlementAdviceInput struct {
@@ -79,11 +82,13 @@ type BreakItem struct {
 	Status                 string  `json:"status"`
 	Currency               string  `json:"currency"`
 	VarianceAmountMinor    string  `json:"variance_amount_minor"`
+	ClearingRecordID       *string `json:"clearing_record_id,omitempty"`
 	SuspenseItemID         *string `json:"suspense_item_id,omitempty"`
 	SuspenseRemainingMinor *string `json:"suspense_remaining_minor,omitempty"`
 	OrganizationID         *string `json:"organization_id,omitempty"`
 	Version                int64   `json:"version"`
 	CreatedAt              string  `json:"created_at"`
+	IdempotentReplayed     bool    `json:"idempotent_replayed,omitempty"`
 }
 
 type ResolveBreakRequest struct {
@@ -92,6 +97,8 @@ type ResolveBreakRequest struct {
 	ActorID         string
 	ReasonCode      string
 	Note            string
+	IdempotencyKey  string
+	RequestHash     []byte
 }
 
 // ReconcileThreeWay persists the independent network settlement advice and FBO bank statement
@@ -126,30 +133,30 @@ func ReconcileThreeWay(
 
 	grossPres, err := strconv.ParseInt(advice.GrossPresentmentsMinor, 10, 64)
 	if err != nil {
-		return ThreeWayReport{}, err
+		return ThreeWayReport{}, fmt.Errorf("%w: invalid gross_presentments_minor: %v", ErrInvalidEvidence, err)
 	}
 	grossRef, err := strconv.ParseInt(advice.GrossRefundsMinor, 10, 64)
 	if err != nil {
-		return ThreeWayReport{}, err
+		return ThreeWayReport{}, fmt.Errorf("%w: invalid gross_refunds_minor: %v", ErrInvalidEvidence, err)
 	}
 	netPrin, err := strconv.ParseInt(advice.NetPrincipalMinor, 10, 64)
 	if err != nil {
-		return ThreeWayReport{}, err
+		return ThreeWayReport{}, fmt.Errorf("%w: invalid net_principal_minor: %v", ErrInvalidEvidence, err)
 	}
 	netIC, err := strconv.ParseInt(advice.NetInterchangeMinor, 10, 64)
 	if err != nil {
-		return ThreeWayReport{}, err
+		return ThreeWayReport{}, fmt.Errorf("%w: invalid net_interchange_minor: %v", ErrInvalidEvidence, err)
 	}
 	netWire, err := strconv.ParseInt(advice.NetSettlementWireMinor, 10, 64)
 	if err != nil {
-		return ThreeWayReport{}, err
+		return ThreeWayReport{}, fmt.Errorf("%w: invalid net_settlement_wire_minor: %v", ErrInvalidEvidence, err)
 	}
 
 	var report ThreeWayReport
 	err = postgres.WithWorkerTx(ctx, pool, func(tx pgx.Tx) error {
 		valDate, err := time.Parse("2006-01-02", advice.ValueDate)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: invalid advice value_date: %v", ErrInvalidEvidence, err)
 		}
 
 		// Canonical advisory locks serialize concurrent idempotent replays of advice, statement & movements.
@@ -246,11 +253,11 @@ func ReconcileThreeWay(
 		for _, m := range stmt.Movements {
 			mAmt, err := strconv.ParseInt(m.AmountMinor, 10, 64)
 			if err != nil {
-				return err
+				return fmt.Errorf("%w: invalid movement amount_minor: %v", ErrInvalidEvidence, err)
 			}
 			mDate, err := time.Parse("2006-01-02", m.ValueDate)
 			if err != nil {
-				return err
+				return fmt.Errorf("%w: invalid movement value_date: %v", ErrInvalidEvidence, err)
 			}
 
 			var exStmt, exDir, exCcy, exRef, exCP string
@@ -378,7 +385,7 @@ func ReconcileThreeWay(
 func ListBreaks(ctx context.Context, db ledger.DBTX, statusFilter string) ([]BreakItem, error) {
 	query := `
 		SELECT rb.id, rb.break_code, rb.severity, rb.status, rb.currency,
-		       rb.variance_amount_minor, rb.suspense_item_id, si.remaining_amount_minor,
+		       rb.variance_amount_minor, rb.clearing_record_id, rb.suspense_item_id, si.remaining_amount_minor,
 		       si.organization_id, rb.version, rb.created_at
 		FROM public.reconciliation_breaks rb
 		LEFT JOIN public.suspense_items si ON si.id = rb.suspense_item_id
@@ -399,12 +406,12 @@ func ListBreaks(ctx context.Context, db ledger.DBTX, statusFilter string) ([]Bre
 	items := make([]BreakItem, 0)
 	for rows.Next() {
 		var id uuid.UUID
-		var suspID, orgID *uuid.UUID
+		var clrRecID, suspID, orgID *uuid.UUID
 		var suspRem *int64
 		var code, sev, st, ccy string
 		var variance, ver int64
 		var createdAt time.Time
-		if err := rows.Scan(&id, &code, &sev, &st, &ccy, &variance, &suspID, &suspRem, &orgID, &ver, &createdAt); err != nil {
+		if err := rows.Scan(&id, &code, &sev, &st, &ccy, &variance, &clrRecID, &suspID, &suspRem, &orgID, &ver, &createdAt); err != nil {
 			return nil, err
 		}
 		b := BreakItem{
@@ -416,6 +423,10 @@ func ListBreaks(ctx context.Context, db ledger.DBTX, statusFilter string) ([]Bre
 			VarianceAmountMinor: strconv.FormatInt(variance, 10),
 			Version:             ver,
 			CreatedAt:           createdAt.UTC().Format(time.RFC3339),
+		}
+		if clrRecID != nil {
+			s := clrRecID.String()
+			b.ClearingRecordID = &s
 		}
 		if suspID != nil {
 			s := suspID.String()
@@ -438,8 +449,44 @@ func ListBreaks(ctx context.Context, db ledger.DBTX, statusFilter string) ([]Bre
 // compensating journal clearing either suspense_items (DEBIT or CREDIT suspense) or
 // DUPLICATE_PRESENTMENT DISPUTE_RECEIVABLE exposure.
 func ResolveBreak(ctx context.Context, pool *pgxpool.Pool, breakID uuid.UUID, req ResolveBreakRequest) (BreakItem, error) {
+	req.Action = strings.TrimSpace(req.Action)
+	req.ActorID = strings.TrimSpace(req.ActorID)
+	req.ReasonCode = strings.TrimSpace(req.ReasonCode)
+	req.IdempotencyKey = strings.TrimSpace(req.IdempotencyKey)
+
+	if req.Action == "" || req.ActorID == "" || req.ReasonCode == "" {
+		return BreakItem{}, fmt.Errorf("%w: action, actor_id, and reason_code are required", ErrInvalidAction)
+	}
+
 	var out BreakItem
 	err := postgres.WithWorkerTx(ctx, pool, func(tx pgx.Tx) error {
+		endpoint := "POST /v1/reconciliation/breaks/" + breakID.String() + "/resolve"
+		if req.IdempotencyKey != "" {
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "break_idem:"+endpoint+":"+req.IdempotencyKey); err != nil {
+				return err
+			}
+			var savedHash, savedBody []byte
+			err := tx.QueryRow(ctx, `
+				SELECT request_hash, response_body
+				FROM public.idempotency_keys
+				WHERE organization_id = '00000000-0000-0000-0000-000000000000'::uuid
+				  AND endpoint = $1
+				  AND idempotency_key = $2
+				  AND expires_at > now()
+			`, endpoint, req.IdempotencyKey).Scan(&savedHash, &savedBody)
+			if err == nil {
+				if len(req.RequestHash) > 0 && !bytes.Equal(savedHash, req.RequestHash) {
+					return ErrIdempotencyMismatch
+				}
+				if err := json.Unmarshal(savedBody, &out); err != nil {
+					return err
+				}
+				out.IdempotentReplayed = true
+				return nil
+			} else if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
 		var (
 			status, code, sev, ccyStr string
 			variance, curVer          int64
@@ -711,6 +758,26 @@ func ResolveBreak(ctx context.Context, pool *pgxpool.Pool, breakID uuid.UUID, re
 			VarianceAmountMinor: strconv.FormatInt(variance, 10),
 			Version:             newVer,
 			CreatedAt:           updatedAt.UTC().Format(time.RFC3339),
+		}
+		if req.IdempotencyKey != "" && len(req.RequestHash) > 0 {
+			respJSON, mErr := json.Marshal(out)
+			if mErr != nil {
+				return mErr
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO public.idempotency_keys (
+					organization_id, endpoint, idempotency_key, request_hash,
+					response_status, response_body, expires_at
+				)
+				VALUES ('00000000-0000-0000-0000-000000000000'::uuid, $1, $2, $3, 200, $4, now() + interval '24 hours')
+				ON CONFLICT (organization_id, endpoint, idempotency_key) DO UPDATE
+				SET request_hash = EXCLUDED.request_hash,
+				    response_status = EXCLUDED.response_status,
+				    response_body = EXCLUDED.response_body,
+				    expires_at = EXCLUDED.expires_at
+			`, endpoint, req.IdempotencyKey, req.RequestHash, respJSON); err != nil {
+				return err
+			}
 		}
 		return nil
 	})

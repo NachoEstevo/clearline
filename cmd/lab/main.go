@@ -2,20 +2,18 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"sort"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/NachoEstevo/clearline/internal/authorization"
+	"github.com/NachoEstevo/clearline/internal/chaos"
 	"github.com/NachoEstevo/clearline/internal/ledger"
 	"github.com/NachoEstevo/clearline/internal/postgres"
 	"github.com/NachoEstevo/clearline/internal/webhooks"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type scenario struct {
@@ -28,8 +26,8 @@ var plannedScenarios = []scenario{
 	{ID: "double-spend-storm", Name: "200x Double-Spend Concurrency Storm", Description: "200 parallel $100 swipes against $100 pocket -> 1 approved, 199 declined, 0 deadlocks"},
 	{ID: "idempotency-race-tamper", Name: "Idempotency Race, Network Retry & Tamper", Description: "25 in-flight duplicates (409), network retry under new HTTP key, +1c tamper (422)"},
 	{ID: "deadlock-torture", Name: "Opposing Auto-FX + Expiry Deadlock Torture", Description: "Concurrent EUR->USD and USD->EUR swipes racing expiry sweeper -> 0 PG 40P01"},
-	{ID: "clearing-crash-3way", Name: "Resumable Mid-Batch Clearing & 3-Way Recon", Description: "Seeded T+1 chaos batch with simulated crash resume + 3-way FBO proof"},
-	{ID: "webhook-crash-dedup", Name: "Outbox Post-Accept Crash & Receiver Dedup", Description: "Crash after receiver ACK before local DB ACK -> 2 deliveries, 1 receiver effect"},
+	{ID: "clearing-crash-3way", Name: "Resumable Mid-Batch Clearing & 3-Way Recon", Description: "6-record clearing batch crash/resume + 3-way tie-out + HITL suspense clear"},
+	{ID: "webhook-crash-dedup", Name: "Outbox Post-Accept Crash & Receiver Dedup", Description: "Crash after receiver ACK before local DB ACK -> 2 deliveries, 1 receipt + DLQ replay"},
 	{ID: "invariant-audit", Name: "6-Query REPEATABLE READ SQL Invariant Audit", Description: "Atomic snapshot verification across GL, holds, FBO floor, suspense, and batches"},
 }
 
@@ -58,23 +56,38 @@ func main() {
 			os.Exit(1)
 		}
 	case "double-spend-storm":
-		if err := runDoubleSpendStorm(); err != nil {
-			fmt.Fprintf(os.Stderr, "double-spend-storm failed: %v\n", err)
-			os.Exit(1)
-		}
+		runScenarioCommand(chaos.RunDoubleSpendStorm)
 	case "idempotency-race-tamper":
-		if err := runIdempotencyRaceTamper(); err != nil {
-			fmt.Fprintf(os.Stderr, "idempotency-race-tamper failed: %v\n", err)
-			os.Exit(1)
-		}
+		runScenarioCommand(chaos.RunIdempotencyRaceTamper)
 	case "deadlock-torture":
-		if err := runDeadlockTorture(); err != nil {
-			fmt.Fprintf(os.Stderr, "deadlock-torture failed: %v\n", err)
-			os.Exit(1)
-		}
+		runScenarioCommand(chaos.RunDeadlockTorture)
+	case "clearing-crash-3way":
+		runScenarioCommand(chaos.RunClearingCrashThreeWay)
+	case "webhook-crash-dedup":
+		runScenarioCommand(chaos.RunWebhookCrashDedup)
 	default:
-		fmt.Fprintf(os.Stderr, "usage: lab <list|seed|invariant-audit|double-spend-storm|idempotency-race-tamper|deadlock-torture>\n")
+		fmt.Fprintf(os.Stderr, "usage: lab <list|seed|invariant-audit|double-spend-storm|idempotency-race-tamper|deadlock-torture|clearing-crash-3way|webhook-crash-dedup>\n")
 		os.Exit(2)
+	}
+}
+
+func runScenarioCommand(fn func(context.Context, *postgres.Pools) (chaos.ScenarioReport, error)) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pools, err := openMigratedPools(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open pools failed: %v\n", err)
+		os.Exit(1)
+	}
+	defer pools.Close()
+
+	rep, err := fn(ctx, pools)
+	enc, _ := json.MarshalIndent(rep, "", "  ")
+	fmt.Println(string(enc))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "scenario %s failed: %v\n", rep.Scenario, err)
+		os.Exit(1)
 	}
 }
 
@@ -281,438 +294,6 @@ func runSeed() error {
 	}
 	fmt.Printf("Acme Global Treasury USD post-FX clearing verified: posted=%d available=%d (3 cards seeded)\n", snapUSD.PostedBalance, snapUSD.AvailableBalance)
 	fmt.Println("Acme Global Treasury seed complete (idempotent).")
-	return nil
-}
-
-func runDoubleSpendStorm() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-
-	pools, err := openMigratedPools(ctx)
-	if err != nil {
-		return err
-	}
-	defer pools.Close()
-
-	orgID := uuid.New()
-	custUSD, err := ledger.CreateAccount(ctx, pools.Worker, ledger.CreateAccountRequest{
-		Code: ledger.CodeCustOperating(orgID, ledger.USD), OrganizationID: &orgID,
-		Category: ledger.CategoryLiability, Currency: ledger.USD, EnforceNonNegativePosted: true,
-	})
-	if err != nil {
-		return err
-	}
-	fboUSD, err := ledger.GetAccountByCode(ctx, pools.Worker, ledger.CodeFBOCash(ledger.USD))
-	if err != nil {
-		return err
-	}
-	if _, err := ledger.Post(ctx, pools.Worker, ledger.PostingRequest{
-		TransactionType: "DEPOSIT", ReferenceType: "chaos_seed", ReferenceID: orgID.String(),
-		Legs: []ledger.Leg{
-			{AccountID: fboUSD.ID, Currency: ledger.USD, Direction: ledger.Debit, Amount: 10000},
-			{AccountID: custUSD.ID, Currency: ledger.USD, Direction: ledger.Credit, Amount: 10000},
-		},
-	}); err != nil {
-		return err
-	}
-	card, err := authorization.CreateCard(ctx, pools.Worker, authorization.CreateCardRequest{
-		OrganizationID: orgID, CardholderName: "Chaos Storm Card", Last4: "9999",
-		BaseCurrency: ledger.USD, FallbackCurrencies: []ledger.Currency{ledger.USD},
-		LimitCurrency: ledger.USD, PerTxLimitMinor: 10000, DailyLimitMinor: 1000000, MonthlyLimitMinor: 1000000,
-	})
-	if err != nil {
-		return err
-	}
-
-	const total = 200
-	latencies := make([]int64, total)
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	var approved, declined, deadlocks, errorsCount int64
-
-	for i := 0; i < total; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			<-start
-			t0 := time.Now()
-			res, err := authorization.Authorize(ctx, pools.Auth, authorization.AuthRequest{
-				HTTPIdempotencyKey: fmt.Sprintf("lab-storm-%s-%d", orgID.String(), idx),
-				Network:            "VISA",
-				NetworkAuthID:      fmt.Sprintf("vis-lab-storm-%s-%d", orgID.String(), idx),
-				CardID:             card.ID,
-				MerchantID:         "mrc_chaos",
-				MCC:                "5999",
-				MerchantCountry:    "US",
-				MerchantAmount:     10000,
-				MerchantCurrency:   ledger.USD,
-			})
-			latencies[idx] = time.Since(t0).Milliseconds()
-			if err != nil {
-				var pgErr *pgconn.PgError
-				if errors.As(err, &pgErr) && pgErr.Code == "40P01" {
-					atomic.AddInt64(&deadlocks, 1)
-				} else {
-					atomic.AddInt64(&errorsCount, 1)
-				}
-				return
-			}
-			if res.Decision == authorization.DecisionApproved {
-				atomic.AddInt64(&approved, 1)
-			} else if res.Decision == authorization.DecisionDeclined && res.ResponseCode == authorization.RespInsufficientFunds {
-				atomic.AddInt64(&declined, 1)
-			} else {
-				atomic.AddInt64(&errorsCount, 1)
-			}
-		}(i)
-	}
-	close(start)
-	wg.Wait()
-
-	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	p50 := latencies[total/2]
-	p95 := latencies[(total*95)/100]
-	p99 := latencies[(total*99)/100]
-
-	snap, err := ledger.GetAccountBalance(ctx, pools.Auth, custUSD.ID)
-	if err != nil {
-		return err
-	}
-	audit, err := ledger.VerifyInvariants(ctx, pools.Worker)
-	if err != nil {
-		return err
-	}
-
-	fmt.Printf("Scenario double-spend-storm (200x $100 vs $100):\n")
-	fmt.Printf("  approved=%d  declined=%d  deadlocks=%d  errors=%d\n", approved, declined, deadlocks, errorsCount)
-	fmt.Printf("  balance: posted=%d  pending=%d  available=%d\n", snap.PostedBalance, snap.PendingDebit, snap.AvailableBalance)
-	fmt.Printf("  latency (serialized queue): p50=%dms  p95=%dms  p99=%dms\n", p50, p95, p99)
-	fmt.Printf("  invariants: passed=%v (%d/6 checks, %dms)\n", audit.Passed, audit.TotalChecks, audit.DurationMS)
-
-	if approved != 1 || declined != 199 || deadlocks != 0 || errorsCount != 0 ||
-		snap.PostedBalance != 10000 || snap.PendingDebit != 10000 || snap.AvailableBalance != 0 || !audit.Passed {
-		return errors.New("double-spend-storm assertions failed")
-	}
-	return nil
-}
-
-func runIdempotencyRaceTamper() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-
-	pools, err := openMigratedPools(ctx)
-	if err != nil {
-		return err
-	}
-	defer pools.Close()
-
-	orgID := uuid.New()
-	custUSD, err := ledger.CreateAccount(ctx, pools.Worker, ledger.CreateAccountRequest{
-		Code: ledger.CodeCustOperating(orgID, ledger.USD), OrganizationID: &orgID,
-		Category: ledger.CategoryLiability, Currency: ledger.USD, EnforceNonNegativePosted: true,
-	})
-	if err != nil {
-		return err
-	}
-	fboUSD, _ := ledger.GetAccountByCode(ctx, pools.Worker, ledger.CodeFBOCash(ledger.USD))
-	if _, err := ledger.Post(ctx, pools.Worker, ledger.PostingRequest{
-		TransactionType: "DEPOSIT", ReferenceType: "chaos_seed", ReferenceID: orgID.String(),
-		Legs: []ledger.Leg{
-			{AccountID: fboUSD.ID, Currency: ledger.USD, Direction: ledger.Debit, Amount: 50000},
-			{AccountID: custUSD.ID, Currency: ledger.USD, Direction: ledger.Credit, Amount: 50000},
-		},
-	}); err != nil {
-		return err
-	}
-	card, err := authorization.CreateCard(ctx, pools.Worker, authorization.CreateCardRequest{
-		OrganizationID: orgID, CardholderName: "Idempotency Chaos Card", Last4: "8888",
-		BaseCurrency: ledger.USD, FallbackCurrencies: []ledger.Currency{ledger.USD},
-		LimitCurrency: ledger.USD, PerTxLimitMinor: 50000, DailyLimitMinor: 500000, MonthlyLimitMinor: 500000,
-	})
-	if err != nil {
-		return err
-	}
-
-	entered := make(chan struct{}, 1)
-	release := make(chan struct{})
-	primaryDone := make(chan error, 1)
-	httpKey := "lab-idem-" + orgID.String()
-	netID := "vis-lab-idem-" + orgID.String()
-
-	var conflict409, errs int64
-	var primaryResp authorization.AuthResponse
-
-	go func() {
-		res, err := authorization.Authorize(ctx, pools.Auth, authorization.AuthRequest{
-			HTTPIdempotencyKey: httpKey, Network: "VISA", NetworkAuthID: netID,
-			CardID: card.ID, MerchantID: "mrc_idem", MCC: "5812", MerchantCountry: "US",
-			MerchantAmount: 5000, MerchantCurrency: ledger.USD,
-			InFlightHook: func() {
-				entered <- struct{}{}
-				select {
-				case <-release:
-				case <-ctx.Done():
-				}
-			},
-		})
-		primaryResp = res
-		primaryDone <- err
-	}()
-	select {
-	case <-entered:
-	case pErr := <-primaryDone:
-		return fmt.Errorf("primary exited early: %w", pErr)
-	case <-ctx.Done():
-		return fmt.Errorf("timed out waiting for primary InFlightHook: %w", ctx.Err())
-	}
-
-	var cWG sync.WaitGroup
-	for i := 0; i < 24; i++ {
-		cWG.Add(1)
-		go func() {
-			defer cWG.Done()
-			_, err := authorization.Authorize(ctx, pools.Auth, authorization.AuthRequest{
-				HTTPIdempotencyKey: httpKey, Network: "VISA", NetworkAuthID: netID,
-				CardID: card.ID, MerchantID: "mrc_idem", MCC: "5812", MerchantCountry: "US",
-				MerchantAmount: 5000, MerchantCurrency: ledger.USD,
-			})
-			if errors.Is(err, authorization.ErrIdempotencyInFlight) {
-				atomic.AddInt64(&conflict409, 1)
-			} else {
-				atomic.AddInt64(&errs, 1)
-			}
-		}()
-	}
-	cWG.Wait()
-	close(release)
-	if pErr := <-primaryDone; pErr != nil {
-		return fmt.Errorf("primary Authorize failed: %w", pErr)
-	}
-
-	_, tamperErr := authorization.Authorize(ctx, pools.Auth, authorization.AuthRequest{
-		HTTPIdempotencyKey: httpKey, Network: "VISA", NetworkAuthID: netID,
-		CardID: card.ID, MerchantID: "mrc_idem", MCC: "5812", MerchantCountry: "US",
-		MerchantAmount: 5001, MerchantCurrency: ledger.USD,
-	})
-
-	rev, err := authorization.ReverseAuthorization(ctx, pools.Worker, primaryResp.AuthorizationID, "lab_rev")
-	if err != nil {
-		return err
-	}
-	httpReplay, err := authorization.Authorize(ctx, pools.Auth, authorization.AuthRequest{
-		HTTPIdempotencyKey: httpKey, Network: "VISA", NetworkAuthID: netID,
-		CardID: card.ID, MerchantID: "mrc_idem", MCC: "5812", MerchantCountry: "US",
-		MerchantAmount: 5000, MerchantCurrency: ledger.USD,
-	})
-	if err != nil {
-		return err
-	}
-	netReplay, err := authorization.Authorize(ctx, pools.Auth, authorization.AuthRequest{
-		HTTPIdempotencyKey: "lab-new-http-" + orgID.String(), Network: "VISA", NetworkAuthID: netID,
-		CardID: card.ID, MerchantID: "mrc_idem", MCC: "5812", MerchantCountry: "US",
-		MerchantAmount: 5000, MerchantCurrency: ledger.USD,
-	})
-	if err != nil {
-		return err
-	}
-
-	fmt.Printf("Scenario idempotency-race-tamper:\n")
-	fmt.Printf("  25x in-flight (service layer): primary_approved=%v  in_flight_conflicts=%d  errors=%d\n",
-		primaryResp.Decision == authorization.DecisionApproved, conflict409, errs)
-	fmt.Printf("  +1c tamper rejected (422): %v\n", errors.Is(tamperErr, authorization.ErrIdempotencyPayloadMismatch))
-	fmt.Printf("  after reversal (%d released): http_replay=%v net_replay=%v same_t0_auth=%v\n",
-		rev.ReleasedMinor, httpReplay.IdempotentReplayed, netReplay.IdempotentReplayed,
-		httpReplay.AuthorizationID == primaryResp.AuthorizationID && netReplay.AuthorizationID == primaryResp.AuthorizationID &&
-			httpReplay.Status == authorization.StatusAuthorized && netReplay.Status == authorization.StatusAuthorized)
-
-	if primaryResp.Decision != authorization.DecisionApproved || conflict409 != 24 || errs != 0 ||
-		!errors.Is(tamperErr, authorization.ErrIdempotencyPayloadMismatch) ||
-		rev.NoOp || rev.ReleasedMinor != 5000 ||
-		!httpReplay.IdempotentReplayed || !netReplay.IdempotentReplayed ||
-		httpReplay.AuthorizationID != primaryResp.AuthorizationID || netReplay.AuthorizationID != primaryResp.AuthorizationID ||
-		httpReplay.Status != authorization.StatusAuthorized || netReplay.Status != authorization.StatusAuthorized {
-		return errors.New("idempotency-race-tamper assertions failed")
-	}
-	return nil
-}
-
-func runDeadlockTorture() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-
-	pools, err := openMigratedPools(ctx)
-	if err != nil {
-		return err
-	}
-	defer pools.Close()
-
-	orgID := uuid.New()
-	custUSD, err := ledger.CreateAccount(ctx, pools.Worker, ledger.CreateAccountRequest{
-		Code: ledger.CodeCustOperating(orgID, ledger.USD), OrganizationID: &orgID,
-		Category: ledger.CategoryLiability, Currency: ledger.USD, EnforceNonNegativePosted: true,
-	})
-	if err != nil {
-		return err
-	}
-	custEUR, err := ledger.CreateAccount(ctx, pools.Worker, ledger.CreateAccountRequest{
-		Code: ledger.CodeCustOperating(orgID, ledger.EUR), OrganizationID: &orgID,
-		Category: ledger.CategoryLiability, Currency: ledger.EUR, EnforceNonNegativePosted: true,
-	})
-	if err != nil {
-		return err
-	}
-	fboUSD, err := ledger.GetAccountByCode(ctx, pools.Worker, ledger.CodeFBOCash(ledger.USD))
-	if err != nil {
-		return err
-	}
-	fboEUR, err := ledger.GetAccountByCode(ctx, pools.Worker, ledger.CodeFBOCash(ledger.EUR))
-	if err != nil {
-		return err
-	}
-	if _, err := ledger.Post(ctx, pools.Worker, ledger.PostingRequest{
-		TransactionType: "DEPOSIT", ReferenceType: "torture_seed", ReferenceID: "usd-" + orgID.String(),
-		Legs: []ledger.Leg{
-			{AccountID: fboUSD.ID, Currency: ledger.USD, Direction: ledger.Debit, Amount: 500000},
-			{AccountID: custUSD.ID, Currency: ledger.USD, Direction: ledger.Credit, Amount: 500000},
-		},
-	}); err != nil {
-		return err
-	}
-	if _, err := ledger.Post(ctx, pools.Worker, ledger.PostingRequest{
-		TransactionType: "DEPOSIT", ReferenceType: "torture_seed", ReferenceID: "eur-" + orgID.String(),
-		Legs: []ledger.Leg{
-			{AccountID: fboEUR.ID, Currency: ledger.EUR, Direction: ledger.Debit, Amount: 500000},
-			{AccountID: custEUR.ID, Currency: ledger.EUR, Direction: ledger.Credit, Amount: 500000},
-		},
-	}); err != nil {
-		return err
-	}
-
-	// Charge both cards in GBP (no GBP pocket exists!) forcing opposing Auto-FX fallback paths.
-	cardA, err := authorization.CreateCard(ctx, pools.Worker, authorization.CreateCardRequest{
-		OrganizationID: orgID, CardholderName: "Torture GBP->EUR", Last4: "7001",
-		BaseCurrency: ledger.USD, FallbackCurrencies: []ledger.Currency{ledger.EUR, ledger.USD},
-		LimitCurrency: ledger.USD, PerTxLimitMinor: 50000, DailyLimitMinor: 500000, MonthlyLimitMinor: 5000000,
-	})
-	if err != nil {
-		return err
-	}
-	cardB, err := authorization.CreateCard(ctx, pools.Worker, authorization.CreateCardRequest{
-		OrganizationID: orgID, CardholderName: "Torture GBP->USD", Last4: "7002",
-		BaseCurrency: ledger.EUR, FallbackCurrencies: []ledger.Currency{ledger.USD, ledger.EUR},
-		LimitCurrency: ledger.EUR, PerTxLimitMinor: 50000, DailyLimitMinor: 500000, MonthlyLimitMinor: 5000000,
-	})
-	if err != nil {
-		return err
-	}
-
-	const workers = 40
-	start := make(chan struct{})
-	stopSweeper := make(chan struct{})
-	var wg sync.WaitGroup
-	var sweeperWG sync.WaitGroup
-	var deadlocks, errs, eurFX, usdFX, revCount, expCount int64
-
-	sweeperWG.Add(1)
-	go func() {
-		defer sweeperWG.Done()
-		for {
-			select {
-			case <-stopSweeper:
-				return
-			default:
-				res, sErr := authorization.ExpireStaleHolds(ctx, pools.Worker, 50)
-				if sErr != nil {
-					var pgErr *pgconn.PgError
-					if errors.As(sErr, &pgErr) && pgErr.Code == "40P01" {
-						atomic.AddInt64(&deadlocks, 1)
-					} else {
-						atomic.AddInt64(&errs, 1)
-					}
-				} else {
-					atomic.AddInt64(&expCount, int64(len(res)))
-				}
-				time.Sleep(5 * time.Millisecond)
-			}
-		}
-	}()
-
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			<-start
-			card := cardA
-			expCcy := ledger.EUR
-			if idx%2 == 1 {
-				card = cardB
-				expCcy = ledger.USD
-			}
-			res, err := authorization.Authorize(ctx, pools.Auth, authorization.AuthRequest{
-				HTTPIdempotencyKey: fmt.Sprintf("lab-tort-%s-%d", orgID.String(), idx),
-				Network:            "VISA",
-				NetworkAuthID:      fmt.Sprintf("vis-lab-tort-%s-%d", orgID.String(), idx),
-				CardID:             card.ID,
-				MerchantID:         "mrc_torture",
-				MCC:                "5812",
-				MerchantCountry:    "GB",
-				MerchantAmount:     2000,
-				MerchantCurrency:   ledger.GBP,
-			})
-			if err != nil {
-				var pgErr *pgconn.PgError
-				if errors.As(err, &pgErr) && pgErr.Code == "40P01" {
-					atomic.AddInt64(&deadlocks, 1)
-				} else {
-					atomic.AddInt64(&errs, 1)
-				}
-				return
-			}
-			if res.Decision != authorization.DecisionApproved || res.FundingCurrency != expCcy {
-				atomic.AddInt64(&errs, 1)
-				return
-			}
-			if expCcy == ledger.EUR {
-				atomic.AddInt64(&eurFX, 1)
-			} else {
-				atomic.AddInt64(&usdFX, 1)
-			}
-			if idx%4 == 0 {
-				rev, rErr := authorization.ReverseAuthorization(ctx, pools.Worker, res.AuthorizationID, "torture_rev")
-				if rErr != nil {
-					atomic.AddInt64(&errs, 1)
-				} else if !rev.NoOp && rev.NewStatus == authorization.StatusReversed {
-					atomic.AddInt64(&revCount, 1)
-				}
-			} else if idx%4 == 1 {
-				if fErr := authorization.FastForwardExpiry(ctx, pools.Worker, res.AuthorizationID); fErr != nil {
-					atomic.AddInt64(&errs, 1)
-				}
-			}
-		}(i)
-	}
-	close(start)
-	wg.Wait()
-	time.Sleep(50 * time.Millisecond)
-	close(stopSweeper)
-	sweeperWG.Wait()
-
-	finalSweep, err := authorization.ExpireStaleHolds(ctx, pools.Worker, 50)
-	if err != nil {
-		return err
-	}
-	expCount += int64(len(finalSweep))
-
-	audit, err := ledger.VerifyInvariants(ctx, pools.Worker)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("Scenario deadlock-torture (40 opposing GBP->EUR & GBP->USD Auto-FX + reversals + overlapping expiry sweeps):\n")
-	fmt.Printf("  eur_fx=%d  usd_fx=%d  reversed=%d  expired=%d  deadlocks(40P01)=%d  errors=%d  invariants=%v (%d/6)\n",
-		eurFX, usdFX, revCount, expCount, deadlocks, errs, audit.Passed, audit.TotalChecks)
-	if deadlocks != 0 || errs != 0 || eurFX != 20 || usdFX != 20 || revCount != 10 || expCount < 10 || !audit.Passed {
-		return errors.New("deadlock-torture assertions failed")
-	}
 	return nil
 }
 
