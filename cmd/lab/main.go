@@ -13,6 +13,7 @@ import (
 	"github.com/NachoEstevo/clearline/internal/authorization"
 	"github.com/NachoEstevo/clearline/internal/ledger"
 	"github.com/NachoEstevo/clearline/internal/postgres"
+	"github.com/NachoEstevo/clearline/internal/webhooks"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -258,6 +259,17 @@ func runSeed() error {
 		if _, err := authorization.EnsureCardIdempotently(ctx, pools.Worker, cs); err != nil {
 			return err
 		}
+	}
+
+	webhookURL := os.Getenv("MOCK_WEBHOOK_URL")
+	if webhookURL == "" {
+		webhookURL = "http://127.0.0.1:8080/internal/mock-webhook-receiver"
+	}
+	if _, err := webhooks.RegisterEndpoint(ctx, pools.Worker, acmeOrgID, webhookURL, "whsec_clearline_demo_primary", "whsec_clearline_demo_previous"); err != nil {
+		return err
+	}
+	if _, err := webhooks.RegisterEndpoint(ctx, pools.Worker, webhooks.SystemOrgID, webhookURL, "whsec_clearline_demo_primary", "whsec_clearline_demo_previous"); err != nil {
+		return err
 	}
 
 	snapUSD, err := ledger.GetAccountBalance(ctx, pools.Auth, custAccounts[ledger.USD].ID)

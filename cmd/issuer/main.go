@@ -14,6 +14,7 @@ import (
 	"github.com/NachoEstevo/clearline/internal/httpapi"
 	"github.com/NachoEstevo/clearline/internal/ledger"
 	"github.com/NachoEstevo/clearline/internal/postgres"
+	"github.com/NachoEstevo/clearline/internal/webhooks"
 )
 
 func main() {
@@ -103,9 +104,9 @@ func runWorker(ctx context.Context, logger *slog.Logger, pools *postgres.Pools) 
 		logger.Error("worker pool ping failed", "error", err)
 		os.Exit(1)
 	}
-	logger.Info("clearline worker ready (hold expiry sweeper active)")
+	logger.Info("clearline worker ready (hold expiry sweeper + outbox webhook dispatcher active)")
 
-	sweep := func() {
+	sweepHolds := func() {
 		sweepCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		released, err := authorization.ExpireStaleHolds(sweepCtx, pools.Worker, 100)
@@ -120,17 +121,48 @@ func runWorker(ctx context.Context, logger *slog.Logger, pools *postgres.Pools) 
 		}
 	}
 
-	sweep()
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
+	whClient := &http.Client{Timeout: 5 * time.Second}
+	pumpWebhooks := func() {
+		whCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if _, err := webhooks.FanOutOutbox(whCtx, pools.Worker, 100); err != nil && ctx.Err() == nil {
+			logger.Error("outbox fanout error", "error", err)
+			return
+		}
+		stats, err := webhooks.DeliverDueBatch(whCtx, pools.Worker, whClient, webhooks.DeliverOptions{Limit: 50})
+		if err != nil {
+			if ctx.Err() == nil {
+				logger.Error("webhook delivery batch error", "error", err)
+			}
+			return
+		}
+		if stats.Delivered > 0 || stats.DeadLettered > 0 || stats.Retried > 0 {
+			logger.Info("webhook delivery cycle",
+				"claimed", stats.Claimed,
+				"delivered", stats.Delivered,
+				"retried", stats.Retried,
+				"dead_lettered", stats.DeadLettered,
+			)
+		}
+	}
+
+	sweepHolds()
+	pumpWebhooks()
+
+	holdTicker := time.NewTicker(30 * time.Second)
+	defer holdTicker.Stop()
+	whTicker := time.NewTicker(2 * time.Second)
+	defer whTicker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			logger.Info("shutting down worker")
 			return
-		case <-ticker.C:
-			sweep()
+		case <-holdTicker.C:
+			sweepHolds()
+		case <-whTicker.C:
+			pumpWebhooks()
 		}
 	}
 }
