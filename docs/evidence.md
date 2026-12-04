@@ -1,6 +1,6 @@
 # Verification, Chaos Scenarios & Evidence Criteria
 
-> **Status:** **Milestone 3 Verified** (PostgreSQL 16 sealed double-entry ledger, real-time card authorization, Auto-FX + cumulative partial-capture math, dual-layer idempotency, resumable T+1 clearing, 3-way reconciliation & HITL suspense workbench, Claim-Commit-HTTP-Update outbox webhooks, 6 `REPEATABLE READ` invariants, and Chaos Scenarios 1–5 verified locally). Milestone 4 sustained benchmark & UI operator console follow next.
+> **Status:** **Milestones 1–4 Verified** (PostgreSQL 16 sealed double-entry ledger, real-time card authorization, Auto-FX + cumulative partial-capture math, dual-layer idempotency, resumable T+1 clearing, 3-way reconciliation & HITL suspense workbench, Claim-Commit-HTTP-Update outbox webhooks, Wise-inspired Next.js operator console, `1,000`-card HTTP sustained benchmark at `179.7 RPS` / `p99=39.47ms`, and all 6 `REPEATABLE READ` invariants verified locally).
 
 ---
 
@@ -19,7 +19,7 @@ To avoid phantom inconsistencies when auditing under concurrent traffic, all six
 
 ## 2. Observed Milestone 1–3 Verification Results
 
-* **Environment:** Windows 11 (`windows/amd64`), Go `go1.27.4`, Docker PostgreSQL `16-alpine` (`clearline-postgres`).
+* **Environment:** Windows 11 (`windows/amd64`), AMD Ryzen 7 9700X (8C/16T), `61.7 GB` RAM, Go `go1.27.4`, Node `v22.13.0` (`pnpm 9.15.4`), Docker PostgreSQL `16.10` (`clearline-postgres`).
 * **Reproduce locally:**
   ```powershell
   .\scripts\dev.ps1 up
@@ -30,19 +30,22 @@ To avoid phantom inconsistencies when auditing under concurrent traffic, all six
   go run ./cmd/lab deadlock-torture
   go run ./cmd/lab clearing-crash-3way
   go run ./cmd/lab webhook-crash-dedup
+  .\scripts\dev.ps1 bench
   .\scripts\dev.ps1 audit
   ```
 
 | Suite / Command | Scope Verified | Observed Result |
 | :--- | :--- | :--- |
-| `go test -count=1 ./internal/fx/...` | 50bps EUR->USD + 2% volatility buffer, ISO-4217 scaling (`JPY` exp `0`, `KWD` exp `3`), zero-markup `FX_ROUNDING_PNL` dust, `4c+1c` monotone spread regression, 3-part cumulative split == single capture, overflow guards | **PASS** (`0.355s`) |
-| `go test -count=1 ./internal/ledger/...` | Unit validation (`int64` overflow safety, multi-currency zero-sum, checked addition/subtraction) | **PASS** (`0.355s`) |
-| `go test -count=1 ./internal/postgres/...` | Fresh migration idempotency (`0001..0005`, concurrent advisory-locked runners), sub-ms `SET LOCAL` timeout rounding | **PASS** (`0.149s`) |
-| `go test -count=1 ./internal/webhooks/...` | Stripe-style `t=...,v1=...` dual-key rotation HMAC verification, tamper/replay skew rejection, ADR-005 loopback egress allowlist | **PASS** (`0.394s`) |
-| `go test -count=1 ./tests/integration/...` | All 17 live Postgres integration tests (Milestones 1–3: sealed GL attacks, FBO floor + overdraft, policy/Auto-FX, `200x` double-spend storm, `25x` idempotency race/tamper, `40x` opposing Auto-FX torture, `testdata/` fixture resumable mid-batch clearing & 3-way tie-out, unmatched forced-post + `ErrVersionConflict` + HITL resolution, declined auth forced-post + FX over-capture + duplicate ARN `DISPUTE_RECEIVABLE`, webhook post-accept crash dedup + outage->DLQ->replay, HTTP API + CORS + `503` outage) | **PASS** (`4.664s`) |
+| `go test -count=1 ./internal/fx/...` | 50bps EUR->USD + 2% volatility buffer, ISO-4217 scaling (`JPY` exp `0`, `KWD` exp `3`), zero-markup `FX_ROUNDING_PNL` dust, `4c+1c` monotone spread regression, 3-part cumulative split == single capture, overflow guards | **PASS** (`0.364s`) |
+| `go test -count=1 ./internal/ledger/...` | Unit validation (`int64` overflow safety, multi-currency zero-sum, checked addition/subtraction) | **PASS** (`0.361s`) |
+| `go test -count=1 ./internal/postgres/...` | Fresh migration idempotency (`0001..0005`, concurrent advisory-locked runners), sub-ms `SET LOCAL` timeout rounding | **PASS** (`0.158s`) |
+| `go test -count=1 ./internal/webhooks/...` | Stripe-style `t=...,v1=...` dual-key rotation HMAC verification, tamper/replay skew rejection, ADR-005 loopback egress allowlist | **PASS** (`0.419s`) |
+| `go test -count=1 ./tests/integration/...` | All 17 live Postgres integration tests (Milestones 1–3: sealed GL attacks, FBO floor + overdraft, policy/Auto-FX, `200x` double-spend storm, `25x` idempotency race/tamper, `40x` opposing Auto-FX torture, `testdata/` fixture resumable mid-batch clearing & 3-way tie-out, unmatched forced-post + `ErrVersionConflict` + HITL resolution, declined auth forced-post + FX over-capture + duplicate ARN `DISPUTE_RECEIVABLE`, webhook post-accept crash dedup + outage->DLQ->replay, HTTP API + CORS + `503` outage) | **PASS** (`4.611s`) |
+| `pnpm --dir web typecheck && pnpm --dir web build` | TypeScript strict typecheck + Next.js 15 production build for Wise-inspired console (`web/src/`) | **PASS** (`2.5s` build) |
 | `go run ./cmd/lab seed` | Idempotent Acme Global Treasury bootstrap (`USD 9988944`, `EUR 5000000`, `GBP 2500000`, 3 virtual cards + webhook endpoints) | **PASS** |
-| `go run ./cmd/lab clearing-crash-3way` | 6-record clearing crash at line 3 (`PROCESSING`) -> resume (`FINALIZED`, net `55334`) -> 3-way tie-out (`Matched=true`) -> HITL `POST_TO_CARDHOLDER` (`hitl_resolved=1`) + `6/6` invariants | **PASS** (`310ms`, `6/6` invariants) |
-| `go run ./cmd/lab webhook-crash-dedup` | Post-accept HTTP `200` worker crash -> lease expiry -> redelivery (`delivery_count=2` on 1 receipt row) + `503` outage -> `FAILED_DLQ` -> `ReplayDelivery` preserving `outbox_event_id` (`replay_receipt_delivery_count=1`) + `6/6` invariants | **PASS** (`177ms`, `6/6` invariants) |
+| `go run ./cmd/lab clearing-crash-3way` | 6-record clearing crash at line 3 (`PROCESSING`) -> resume (`FINALIZED`, net `55334`) -> 3-way tie-out (`Matched=true`) -> HITL `POST_TO_CARDHOLDER` (`hitl_resolved=1`) + `6/6` invariants | **PASS** (`305ms`, `6/6` invariants) |
+| `go run ./cmd/lab webhook-crash-dedup` | Post-accept HTTP `200` worker crash -> lease expiry -> redelivery (`delivery_count=2` on 1 receipt row) + `503` outage -> `FAILED_DLQ` -> `ReplayDelivery` preserving `outbox_event_id` (`replay_receipt_delivery_count=1`) + `6/6` invariants | **PASS** (`139ms`, `6/6` invariants) |
+| `go run ./cmd/lab sustained-benchmark` | HTTP `POST /v1/authorizations` open-loop benchmark: `1,000` USD-funded cards across `100` orgs at `180 RPS` target (`30%` Auto-FX `EUR/GBP -> USD`) + `2` overlapping clearing batches (`10.02s`) | **PASS** (`179.7 RPS`, `1800` approved, `540` Auto-FX, `p50=10.4ms`, `p95=18.22ms`, `p99=39.47ms`, `0` deadlocks/5xx, `6/6` in `30ms`) |
 | `go run ./cmd/lab invariant-audit` | All 6 `REPEATABLE READ READ ONLY` SQL proofs | **PASS** (`6/6`, `violations=0`, `18ms`) |
 
 ---
@@ -58,12 +61,19 @@ To avoid phantom inconsistencies when auditing under concurrent traffic, all six
 
 ---
 
-## 4. Latency Acceptance Criterion (Sustained Multi-Card Load)
+## 4. Latency Acceptance Criterion & Measured Benchmark (Sustained Multi-Card Load)
 
-Note that `double-spend-storm` intentionally points all 200 concurrent requests at **one single card and pocket**, measuring serialization queue time (`p99=1087ms` behind `auth_pool=16`), not disjoint steady-state latency. Sustained multi-card latency under Milestone 2/4 will be measured separately:
+Note that `double-spend-storm` intentionally points all 200 concurrent requests at **one single card and pocket**, measuring serialization queue time (`p99=1087ms` behind `auth_pool=16`), not disjoint steady-state latency. Sustained multi-card latency was measured directly using `go run ./cmd/lab sustained-benchmark`:
 
-- **Measurement Boundary:** API HTTP ingress through committed PostgreSQL authorization response (`total_ms`, `db_tx_ms`, `lock_wait_ms`), reported at `p50 / p95 / p99`.
-- **Target:** `p99 <= 50 ms` across mixed-card sustained load (100–250 RPS across 1,000 active cards with active background clearing batches) on documented hardware.
+- **Target:** `p99 <= 50 ms` across mixed-card sustained load (`100–250 RPS` across `1,000` active cards with active background clearing batches).
+- **Hardware / Environment:** AMD Ryzen 7 9700X (8C/16T), `61.7 GB` RAM, Windows 11 (`windows/amd64`), Go `go1.27.4`, PostgreSQL `16.10` (`clearline-postgres` Docker).
+- **Measured Result (`internal/chaos/benchmark.go` — `RunSustainedBenchmark`):**
+  - Measurement Boundary: **Open-loop `POST /v1/authorizations` HTTP boundary** (`scheduled arrival -> JSON decode -> PostgreSQL COMMIT -> HTTP 200`, keep-alive client)
+  - Provisioned: **`100` organizations / `1,000` active cards** (USD-only operating pockets so all EUR/GBP swipes execute full Auto-FX fallback)
+  - Load Window: **`10.02s`** sustained @ `180 RPS` target (`70%` domestic USD, `30%` cross-border EUR/GBP Auto-FX) with **`2` clearing batches** completing concurrently *inside* the active load window
+  - Outcomes: **`1,800` / `1,800` approved** (`540` Auto-FX approvals), **`0` declines**, **`0` 5xx/deadlocks**, **`0` errors**, **`179.7 RPS`** achieved
+  - End-to-End HTTP Latency: **`p50 = 10.4 ms`**, **`p95 = 18.22 ms`**, **`p99 = 39.47 ms`** (`< 50 ms` target passed)
+  - Post-Run `REPEATABLE READ` Audit: **`6/6 PASS` (`0` violations in `30ms`)**
 
 ---
 

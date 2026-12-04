@@ -2,10 +2,9 @@
 
 **Multi-Currency Corporate Card Issuing, Real-Time Authorization, Sealed Double-Entry Ledger & 3-Way Clearing Reconciliation**
 
-Built with **Go**, **PostgreSQL 16**, and **Next.js** *(console scheduled in Milestone 4)*.
+Built with **Go**, **PostgreSQL 16**, and **Next.js** *(Wise-inspired Operator Console)*.
 
-> **Build Stage:** Foundation, Converged Architecture (RFC v3), OpenAPI Contract & 3-Way Recon Fixtures Complete.
-> Milestones 1–4 implement the runtime SQL migrations, Go core packages, deterministic Chaos Lab, and Next.js operator console.
+> **Build Stage:** **Complete (Milestones 1–4 Verified)** — Sealed PostgreSQL 16 double-entry core, real-time card authorization & Auto-FX engine, resumable T+1 clearing & 3-way reconciliation workbench, Claim-Commit-HTTP-Update outbox webhooks, Wise-inspired Next.js operator console, and 1,000-card HTTP sustained benchmark (`179.7 RPS`, `p99 = 39.47ms`, `0` deadlocks).
 
 ---
 
@@ -38,21 +37,33 @@ Two corporate cards tied to the same **\$100.00 USD** (`10000` minor units) oper
 
 ### Windows (PowerShell)
 ```powershell
-# Verify Go toolchain, vet, build, and tests
+# 1. Start PostgreSQL 16 (requires Docker Desktop running)
+.\scripts\dev.ps1 up
+
+# 2. Verify Go toolchain, vet, build, and all tests
 .\scripts\dev.ps1 check
 
-# Inspect planned deterministic Chaos Lab scenarios
-.\scripts\dev.ps1 lab
+# 3. Seed Acme Global Treasury + 3 virtual cards + local webhook endpoints
+.\scripts\dev.ps1 seed
 
-# Start PostgreSQL 16 (requires Docker Desktop running)
-.\scripts\dev.ps1 up
+# 4. Install frontend dependencies once, then run the Wise-inspired Operator Console
+pnpm --dir web install
+.\scripts\dev.ps1 api      # HTTP API & mock webhook receiver on :8080
+.\scripts\dev.ps1 worker   # Hold expiry sweeper + outbox webhook dispatcher
+.\scripts\dev.ps1 web      # Next.js 15 UI on http://localhost:3000
+
+# 5. List/run Chaos Lab scenarios, run the 1,000-card HTTP benchmark, or run the 6-query audit
+.\scripts\dev.ps1 lab
+go run ./cmd/lab clearing-crash-3way
+.\scripts\dev.ps1 bench
+.\scripts\dev.ps1 audit
 ```
 
 ### Make (Linux / macOS / WSL)
 ```bash
+make up
 make vet && make build && make test
 make lab
-make up
 ```
 
 ---

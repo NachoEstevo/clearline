@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"time"
 
 	"github.com/NachoEstevo/clearline/internal/authorization"
 	"github.com/NachoEstevo/clearline/internal/chaos"
+	"github.com/NachoEstevo/clearline/internal/httpapi"
 	"github.com/NachoEstevo/clearline/internal/ledger"
 	"github.com/NachoEstevo/clearline/internal/postgres"
 	"github.com/NachoEstevo/clearline/internal/webhooks"
@@ -28,6 +31,7 @@ var plannedScenarios = []scenario{
 	{ID: "deadlock-torture", Name: "Opposing Auto-FX + Expiry Deadlock Torture", Description: "Concurrent EUR->USD and USD->EUR swipes racing expiry sweeper -> 0 PG 40P01"},
 	{ID: "clearing-crash-3way", Name: "Resumable Mid-Batch Clearing & 3-Way Recon", Description: "6-record clearing batch crash/resume + 3-way tie-out + HITL suspense clear"},
 	{ID: "webhook-crash-dedup", Name: "Outbox Post-Accept Crash & Receiver Dedup", Description: "Crash after receiver ACK before local DB ACK -> 2 deliveries, 1 receipt + DLQ replay"},
+	{ID: "sustained-benchmark", Name: "1,000-Card Sustained Multi-Card Benchmark", Description: "100 orgs / 1,000 cards at ~200 RPS + concurrent clearing -> 0 deadlocks & p99 latency"},
 	{ID: "invariant-audit", Name: "6-Query REPEATABLE READ SQL Invariant Audit", Description: "Atomic snapshot verification across GL, holds, FBO floor, suspense, and batches"},
 }
 
@@ -65,9 +69,32 @@ func main() {
 		runScenarioCommand(chaos.RunClearingCrashThreeWay)
 	case "webhook-crash-dedup":
 		runScenarioCommand(chaos.RunWebhookCrashDedup)
+	case "sustained-benchmark":
+		runBenchmarkCommand()
 	default:
-		fmt.Fprintf(os.Stderr, "usage: lab <list|seed|invariant-audit|double-spend-storm|idempotency-race-tamper|deadlock-torture|clearing-crash-3way|webhook-crash-dedup>\n")
+		fmt.Fprintf(os.Stderr, "usage: lab <list|seed|invariant-audit|double-spend-storm|idempotency-race-tamper|deadlock-torture|clearing-crash-3way|webhook-crash-dedup|sustained-benchmark>\n")
 		os.Exit(2)
+	}
+}
+
+func runBenchmarkCommand() {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	pools, err := openMigratedPools(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open pools failed: %v\n", err)
+		os.Exit(1)
+	}
+	defer pools.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rep, err := chaos.RunSustainedBenchmark(ctx, pools, httpapi.NewHandler(pools, logger))
+	enc, _ := json.MarshalIndent(rep, "", "  ")
+	fmt.Println(string(enc))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sustained-benchmark failed: %v\n", err)
+		os.Exit(1)
 	}
 }
 

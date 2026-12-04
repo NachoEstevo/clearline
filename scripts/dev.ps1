@@ -10,7 +10,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('up', 'down', 'build', 'vet', 'test', 'check', 'lab', 'seed', 'audit', 'api', 'worker')]
+    [ValidateSet('up', 'down', 'build', 'vet', 'test', 'check', 'lab', 'seed', 'audit', 'bench', 'api', 'worker', 'web')]
     [string] $Task = 'check'
 )
 
@@ -58,8 +58,10 @@ try {
         'lab'    { Invoke-Checked (Resolve-GoExe) @('run', './cmd/lab', 'list') }
         'seed'   { Invoke-Checked (Resolve-GoExe) @('run', './cmd/lab', 'seed') }
         'audit'  { Invoke-Checked (Resolve-GoExe) @('run', './cmd/lab', 'invariant-audit') }
+        'bench'  { Invoke-Checked (Resolve-GoExe) @('run', './cmd/lab', 'sustained-benchmark') }
         'api'    { Invoke-Checked (Resolve-GoExe) @('run', './cmd/issuer', 'api') }
         'worker' { Invoke-Checked (Resolve-GoExe) @('run', './cmd/issuer', 'worker') }
+        'web'    { Invoke-Checked 'pnpm' @('--dir', 'web', 'dev') }
     }
 } finally {
     Pop-Location
