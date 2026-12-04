@@ -39,10 +39,12 @@ export default function OperatorConsolePage() {
   const [receipts, setReceipts] = useState<MockReceiptDTO[]>([]);
   const [outageActive, setOutageActive] = useState(false);
   const [scenarioResults, setScenarioResults] = useState<Record<string, ScenarioReportDTO>>({});
+  const [lastScenarioId, setLastScenarioId] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ msg: string; tone: "ok" | "error" } | null>(null);
 
   const handleScenarioResult = useCallback((rep: ScenarioReportDTO) => {
     setScenarioResults((prev) => ({ ...prev, [rep.scenario]: rep }));
+    setLastScenarioId(rep.scenario);
   }, []);
 
   const notify = useCallback((msg: string, tone: "ok" | "error" = "ok") => {
@@ -188,6 +190,7 @@ export default function OperatorConsolePage() {
             receipts={receipts}
             outageActive={outageActive}
             scenarioResults={scenarioResults}
+            activeScenarioId={lastScenarioId}
             onScenarioResult={handleScenarioResult}
             onRefresh={refreshAll}
             onNotify={notify}

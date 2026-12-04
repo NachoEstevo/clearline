@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Flame,
   ShieldAlert,
@@ -18,18 +18,25 @@ import { api, type MockReceiptDTO, type ScenarioReportDTO, type WebhookDeliveryD
 import { formatTimeShort, shortID } from "@/lib/format";
 import { OverlayModal } from "@/components/ui/OverlayModal";
 import { SuccessCheck } from "@/components/ui/SuccessCheck";
+import { ChaosScenarioVisualizer, type ScenarioId } from "@/components/ChaosScenarioVisualizer";
 
 interface ChaosOutboxViewProps {
   deliveries: WebhookDeliveryDTO[];
   receipts: MockReceiptDTO[];
   outageActive: boolean;
   scenarioResults: Record<string, ScenarioReportDTO>;
+  activeScenarioId?: string | null;
   onScenarioResult: (rep: ScenarioReportDTO) => void;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, tone?: "ok" | "error") => void;
 }
 
-const SCENARIOS = [
+const SCENARIOS: {
+  id: ScenarioId;
+  title: string;
+  detail: string;
+  icon: React.ComponentType<{ className?: string }>;
+}[] = [
   {
     id: "double-spend-storm",
     title: "Double-Spend Storm",
@@ -67,22 +74,36 @@ export function ChaosOutboxView({
   receipts,
   outageActive,
   scenarioResults,
+  activeScenarioId,
   onScenarioResult,
   onRefresh,
   onNotify,
 }: ChaosOutboxViewProps) {
-  const [runningId, setRunningId] = useState<string | null>(null);
+  const isScenarioId = (id?: string | null): id is ScenarioId =>
+    SCENARIOS.some((s) => s.id === id);
+
+  const [selectedScenarioId, setSelectedScenarioId] = useState<ScenarioId>(() =>
+    isScenarioId(activeScenarioId) ? activeScenarioId : "double-spend-storm",
+  );
+  const [runningId, setRunningId] = useState<ScenarioId | null>(null);
   const [pumping, setPumping] = useState(false);
 
   const [inspectScenarioKey, setInspectScenarioKey] = useState<string | null>(null);
   const [inspectDeliveryId, setInspectDeliveryId] = useState<string | null>(null);
   const [inspectReceiptId, setInspectReceiptId] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (isScenarioId(activeScenarioId)) {
+      setSelectedScenarioId(activeScenarioId);
+    }
+  }, [activeScenarioId]);
+
   const inspectScenario = inspectScenarioKey ? scenarioResults[inspectScenarioKey] ?? null : null;
   const inspectDelivery = deliveries.find((d) => d.id === inspectDeliveryId) ?? null;
   const inspectReceipt = receipts.find((r) => r.id === inspectReceiptId) ?? null;
 
-  const handleRunScenario = async (id: string) => {
+  const handleRunScenario = async (id: ScenarioId) => {
+    setSelectedScenarioId(id);
     setRunningId(id);
     try {
       const rep = await api.runScenario(id);
@@ -137,13 +158,13 @@ export function ChaosOutboxView({
 
   return (
     <div className="space-y-10">
-      <section>
-        <div className="mb-5">
+      <section className="space-y-6">
+        <div>
           <h1 className="font-display text-3xl font-extrabold tracking-tight text-wise-forest">
             Chaos Lab
           </h1>
           <p className="mt-1 text-sm text-wise-muted">
-            Deterministic fault injection and transactional outbox recovery verification.
+            Select any fault scenario to inspect what PostgreSQL guarantees beneath the hood, then run it live.
           </p>
         </div>
 
@@ -152,26 +173,30 @@ export function ChaosOutboxView({
             const Icon = sc.icon;
             const rep = scenarioResults[sc.id];
             const busy = runningId === sc.id;
+            const selected = selectedScenarioId === sc.id;
             return (
               <div
                 key={sc.id}
-                className="flex flex-col justify-between rounded-3xl border border-wise-border bg-wise-surface p-6 shadow-xs transition-all duration-200 hover:border-wise-forest/35 hover:shadow-md"
+                className={`flex flex-col justify-between rounded-3xl border bg-wise-surface p-6 shadow-xs transition-all duration-200 hover:border-wise-forest/40 hover:shadow-md ${
+                  selected ? "border-wise-forest/60 ring-2 ring-wise-bright/70" : "border-wise-border"
+                }`}
               >
-                <div>
+                <button
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setSelectedScenarioId(sc.id)}
+                  className="rounded-xl text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-wise-forest/40"
+                >
                   <div className="flex items-start justify-between gap-3">
                     <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-wise-subtle text-wise-forest">
                       <Icon className="h-5 w-5" />
                     </span>
 
                     {rep && (
-                      <button
-                        type="button"
-                        onClick={() => setInspectScenarioKey(sc.id)}
-                        className="inline-flex items-center gap-1.5 rounded-full bg-wise-bright/70 px-3 py-1 text-xs font-bold text-wise-forest transition-colors hover:bg-wise-bright tabular-nums"
-                      >
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-wise-bright/70 px-3 py-1 text-xs font-bold text-wise-forest tabular-nums">
                         <SuccessCheck active={true} triggerKey={rep.duration_ms} size={14} />
                         <span>Passed · {rep.duration_ms}ms</span>
-                      </button>
+                      </span>
                     )}
                   </div>
 
@@ -179,7 +204,7 @@ export function ChaosOutboxView({
                     {sc.title}
                   </h2>
                   <p className="mt-1.5 text-sm leading-relaxed text-wise-muted">{sc.detail}</p>
-                </div>
+                </button>
 
                 <div className="mt-6 flex items-center gap-2">
                   <button
@@ -191,20 +216,32 @@ export function ChaosOutboxView({
                     <Play className={`h-3.5 w-3.5 ${busy ? "animate-pulse" : ""}`} />
                     <span>{busy ? "Running..." : "Run"}</span>
                   </button>
-                  {rep && (
-                    <button
-                      type="button"
-                      onClick={() => setInspectScenarioKey(sc.id)}
-                      className="inline-flex h-10 items-center rounded-full border border-wise-border px-3.5 text-xs font-semibold text-wise-forest hover:bg-wise-canvas"
-                    >
-                      Report
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => setSelectedScenarioId(sc.id)}
+                    className={`inline-flex h-10 items-center rounded-full border px-3.5 text-xs font-semibold transition-colors ${
+                      selected
+                        ? "border-wise-forest bg-wise-forest text-white"
+                        : "border-wise-border text-wise-forest hover:bg-wise-canvas"
+                    }`}
+                  >
+                    {selected ? "Inspecting" : "Trace"}
+                  </button>
                 </div>
               </div>
             );
           })}
         </div>
+
+        <ChaosScenarioVisualizer
+          scenarioId={selectedScenarioId}
+          report={scenarioResults[selectedScenarioId]}
+          running={runningId === selectedScenarioId}
+          anyRunning={runningId !== null}
+          onRun={() => void handleRunScenario(selectedScenarioId)}
+          onOpenRawJson={() => setInspectScenarioKey(selectedScenarioId)}
+        />
       </section>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">

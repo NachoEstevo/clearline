@@ -5,7 +5,6 @@ import {
   ShieldCheck,
   ShieldAlert,
   RefreshCw,
-  Sparkles,
   ChevronDown,
   ArrowRightLeft,
   Flame,
@@ -271,12 +270,14 @@ export function InvariantStrip({
             <div ref={demoWrapRef} className="relative">
               <button
                 type="button"
+                aria-label="Demo flows"
                 aria-expanded={demoOpen}
                 onClick={() => (demoOpen ? closeDemoMenu() : openDemoMenu())}
-                className="inline-flex h-10 items-center gap-2 rounded-full border border-wise-border bg-wise-surface px-4 text-sm font-semibold text-wise-forest transition-colors hover:bg-wise-canvas active:scale-[0.98]"
+                className="inline-flex h-10 items-center gap-1.5 rounded-full border border-wise-border bg-wise-surface px-3 text-xs font-semibold text-wise-forest transition-colors hover:bg-wise-canvas active:scale-[0.98] sm:gap-2 sm:px-4 sm:text-sm"
               >
-                <Sparkles className="h-4 w-4 text-wise-forest" />
-                <span className="hidden sm:inline">Demo flows</span>
+                <span className="whitespace-nowrap">
+                  Demo<span className="hidden sm:inline"> flows</span>
+                </span>
                 <ChevronDown
                   className={`h-3.5 w-3.5 text-wise-muted transition-transform duration-200 ${
                     demoOpen ? "rotate-180" : ""
