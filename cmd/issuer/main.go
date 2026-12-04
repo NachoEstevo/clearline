@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -70,10 +72,17 @@ func runAPI(ctx context.Context, logger *slog.Logger, pools *postgres.Pools) {
 		addr = ":8080"
 	}
 
+	reqCtx, cancelReqs := context.WithCancel(context.Background())
+	defer cancelReqs()
+
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           httpapi.NewHandler(pools, logger),
+		Handler:           httpapi.NewHandlerWithContext(reqCtx, pools, logger),
+		BaseContext:       func(net.Listener) context.Context { return reqCtx },
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      65 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	errCh := make(chan error, 1)
@@ -90,7 +99,12 @@ func runAPI(ctx context.Context, logger *slog.Logger, pools *postgres.Pools) {
 		logger.Info("shutting down api server")
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shutCtx)
+		if err := srv.Shutdown(shutCtx); err != nil {
+			logger.Warn("api graceful shutdown timed out; forcing connection close", "error", err)
+			cancelReqs()
+			_ = srv.Close()
+		}
+		<-errCh
 	case err := <-errCh:
 		if err != nil {
 			logger.Error("api server error", "error", err)
@@ -104,7 +118,7 @@ func runWorker(ctx context.Context, logger *slog.Logger, pools *postgres.Pools) 
 		logger.Error("worker pool ping failed", "error", err)
 		os.Exit(1)
 	}
-	logger.Info("clearline worker ready (hold expiry sweeper + outbox webhook dispatcher active)")
+	logger.Info("clearline worker ready (independent hold expiry sweeper + outbox webhook dispatcher active)")
 
 	sweepHolds := func() {
 		sweepCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -146,23 +160,41 @@ func runWorker(ctx context.Context, logger *slog.Logger, pools *postgres.Pools) 
 		}
 	}
 
-	sweepHolds()
-	pumpWebhooks()
+	var wg sync.WaitGroup
+	wg.Add(2)
 
-	holdTicker := time.NewTicker(30 * time.Second)
-	defer holdTicker.Stop()
-	whTicker := time.NewTicker(2 * time.Second)
-	defer whTicker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			logger.Info("shutting down worker")
-			return
-		case <-holdTicker.C:
-			sweepHolds()
-		case <-whTicker.C:
-			pumpWebhooks()
+	// Dedicated hold-expiry loop ensures slow external webhooks never delay customer hold releases.
+	go func() {
+		defer wg.Done()
+		sweepHolds()
+		holdTicker := time.NewTicker(30 * time.Second)
+		defer holdTicker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-holdTicker.C:
+				sweepHolds()
+			}
 		}
-	}
+	}()
+
+	go func() {
+		defer wg.Done()
+		pumpWebhooks()
+		whTicker := time.NewTicker(2 * time.Second)
+		defer whTicker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-whTicker.C:
+				pumpWebhooks()
+			}
+		}
+	}()
+
+	<-ctx.Done()
+	logger.Info("shutting down worker")
+	wg.Wait()
 }

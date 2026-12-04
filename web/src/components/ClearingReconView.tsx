@@ -11,6 +11,8 @@ interface ClearingReconViewProps {
   batches: ClearingBatchDTO[];
   breaks: BreakItemDTO[];
   breaksLoaded: boolean;
+  statusFilter: "OPEN" | "ALL";
+  onStatusFilterChange: (next: "OPEN" | "ALL") => void;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, tone?: "ok" | "error") => void;
 }
@@ -19,10 +21,11 @@ export function ClearingReconView({
   batches,
   breaks,
   breaksLoaded,
+  statusFilter,
+  onStatusFilterChange,
   onRefresh,
   onNotify,
 }: ClearingReconViewProps) {
-  const [statusFilter, setStatusFilter] = useState<"OPEN" | "ALL">("OPEN");
   const [actorId, setActorId] = useState("ops-lead@clearline.dev");
   const [reasonCode, setReasonCode] = useState("OPS_ATTESTED");
   const [resolvingId, setResolvingId] = useState<string | null>(null);
@@ -184,7 +187,7 @@ export function ClearingReconView({
               <button
                 key={f}
                 type="button"
-                onClick={() => setStatusFilter(f)}
+                onClick={() => onStatusFilterChange(f)}
                 className={`rounded-full px-3.5 py-1 text-xs font-bold transition-colors ${
                   statusFilter === f ? "bg-wise-forest text-white" : "text-wise-muted"
                 }`}

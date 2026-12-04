@@ -254,8 +254,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   getInvariants: () => request<InvariantAuditReport>("/v1/invariants"),
   verifyInvariants: () => request<InvariantAuditReport>("/v1/invariants/verify", { method: "POST" }),
-  getAccounts: () => request<{ items: AccountDTO[] }>("/v1/accounts"),
-  getCards: () => request<{ items: CardDTO[] }>("/v1/cards"),
+  getAccounts: (organizationId?: string, limit = 100) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (organizationId) params.set("organization_id", organizationId);
+    return request<{ items: AccountDTO[] }>(`/v1/accounts?${params.toString()}`);
+  },
+  getCards: (organizationId?: string, limit = 100) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (organizationId) params.set("organization_id", organizationId);
+    return request<{ items: CardDTO[] }>(`/v1/cards?${params.toString()}`);
+  },
   setCardStatus: (cardId: string, status: string) =>
     request<{ card_id: string; status: string }>(`/v1/cards/${cardId}/status`, {
       method: "POST",
@@ -303,8 +311,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  getBreaks: (status = "") =>
-    request<{ items: BreakItemDTO[] }>(`/v1/reconciliation/breaks${status ? `?status=${encodeURIComponent(status)}` : ""}`),
+  getBreaks: (status = "", limit = 100) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (status) params.set("status", status);
+    return request<{ items: BreakItemDTO[] }>(`/v1/reconciliation/breaks?${params.toString()}`);
+  },
   resolveBreak: (
     breakId: string,
     idemKey: string,

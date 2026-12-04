@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2, AlertCircle, X } from "lucide-react";
 import {
   api,
@@ -21,8 +21,12 @@ import { LedgerTraceView } from "@/components/LedgerTraceView";
 import { ClearingReconView } from "@/components/ClearingReconView";
 import { ChaosOutboxView } from "@/components/ChaosOutboxView";
 
+const DEFAULT_ORG_ID = "0193a000-0000-7000-8000-000000000001";
+const POLL_INTERVAL_MS = 5000;
+
 export default function OperatorConsolePage() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("treasury");
+  const [breakFilter, setBreakFilter] = useState<"OPEN" | "ALL">("OPEN");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [verifying, setVerifying] = useState(false);
 
@@ -42,6 +46,15 @@ export default function OperatorConsolePage() {
   const [lastScenarioId, setLastScenarioId] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ msg: string; tone: "ok" | "error" } | null>(null);
 
+  const seqRef = useRef(0);
+  const activeTabRef = useRef<ActiveTab>(activeTab);
+  const breakFilterRef = useRef<"OPEN" | "ALL">(breakFilter);
+  const hasTreasuryRef = useRef(false);
+  const inFlightRef = useRef(false);
+
+  activeTabRef.current = activeTab;
+  breakFilterRef.current = breakFilter;
+
   const handleScenarioResult = useCallback((rep: ScenarioReportDTO) => {
     setScenarioResults((prev) => ({ ...prev, [rep.scenario]: rep }));
     setLastScenarioId(rep.scenario);
@@ -51,64 +64,208 @@ export default function OperatorConsolePage() {
     setBanner({ msg, tone });
   }, []);
 
-  const refreshAll = useCallback(async () => {
-    const settled = await Promise.allSettled([
-      api.getInvariants(),
-      api.getAccounts(),
-      api.getCards(),
-      api.getAuthorizations(40),
-      api.getLedgerTransactions(25),
-      api.getClearingBatches(),
-      api.getBreaks(),
-      api.getWebhookDeliveries(40),
-      api.getWebhookReceipts(40),
-      api.getWebhookOutage(),
-    ]);
+  const fetchTabSlice = useCallback(
+    async (tab: ActiveTab, brkFilter: "OPEN" | "ALL", includeTreasury = false) => {
+      const seq = ++seqRef.current;
+      const errors: unknown[] = [];
 
-    const firstRejected = settled.find((r) => r.status === "rejected");
-    if (settled[0].status === "fulfilled") setReport(settled[0].value);
-    if (settled[1].status === "fulfilled") setAccounts(settled[1].value.items);
-    if (settled[2].status === "fulfilled") setCards(settled[2].value.items);
-    if (settled[3].status === "fulfilled") setAuthorizations(settled[3].value.items);
-    if (settled[4].status === "fulfilled") setTransactions(settled[4].value.items);
-    if (settled[5].status === "fulfilled") setBatches(settled[5].value.items);
-    if (settled[6].status === "fulfilled") {
-      setBreaks(settled[6].value.items);
-      setBreaksLoaded(true);
-    } else {
-      setBreaksLoaded(false);
-    }
-    if (settled[7].status === "fulfilled") setDeliveries(settled[7].value.items);
-    if (settled[8].status === "fulfilled") setReceipts(settled[8].value.items);
-    if (settled[9].status === "fulfilled") setOutageActive(settled[9].value.outage);
+      const tasks: Promise<void>[] = [
+        api
+          .getInvariants()
+          .then((res) => {
+            if (seq === seqRef.current) setReport(res);
+          })
+          .catch((err) => {
+            errors.push(err);
+          }),
+      ];
 
-    if (firstRejected && firstRejected.status === "rejected") {
-      const reason = firstRejected.reason;
-      setApiError(reason instanceof Error ? reason.message : "Failed to load one or more Clearline endpoints");
-    } else {
-      setApiError(null);
-    }
-  }, []);
+      if (tab === "treasury" || includeTreasury) {
+        let accountsOK = false;
+        let cardsOK = false;
+        tasks.push(
+          Promise.allSettled([
+            api.getAccounts(DEFAULT_ORG_ID),
+            api.getCards(DEFAULT_ORG_ID),
+          ]).then(([accRes, cardRes]) => {
+            if (seq !== seqRef.current) return;
+            if (accRes.status === "fulfilled") {
+              setAccounts(accRes.value.items);
+              accountsOK = true;
+            } else {
+              errors.push(accRes.reason);
+            }
+            if (cardRes.status === "fulfilled") {
+              setCards(cardRes.value.items);
+              cardsOK = true;
+            } else {
+              errors.push(cardRes.reason);
+            }
+            if (accountsOK && cardsOK) {
+              hasTreasuryRef.current = true;
+            }
+          }),
+        );
+      }
+
+      if (tab === "ledger") {
+        tasks.push(
+          api
+            .getAuthorizations(40)
+            .then((res) => {
+              if (seq === seqRef.current) setAuthorizations(res.items);
+            })
+            .catch((err) => {
+              errors.push(err);
+            }),
+          api
+            .getLedgerTransactions(25)
+            .then((res) => {
+              if (seq === seqRef.current) setTransactions(res.items);
+            })
+            .catch((err) => {
+              errors.push(err);
+            }),
+        );
+      }
+
+      if (tab === "clearing") {
+        const statusParam = brkFilter === "OPEN" ? "OPEN,INVESTIGATING" : "";
+        tasks.push(
+          api
+            .getClearingBatches()
+            .then((res) => {
+              if (seq === seqRef.current) setBatches(res.items);
+            })
+            .catch((err) => {
+              errors.push(err);
+            }),
+          api
+            .getBreaks(statusParam, 100)
+            .then((res) => {
+              if (seq === seqRef.current) {
+                setBreaks(res.items);
+                setBreaksLoaded(true);
+              }
+            })
+            .catch((err) => {
+              if (seq === seqRef.current) setBreaksLoaded(false);
+              errors.push(err);
+            }),
+        );
+      }
+
+      if (tab === "chaos") {
+        tasks.push(
+          api
+            .getWebhookDeliveries(40)
+            .then((res) => {
+              if (seq === seqRef.current) setDeliveries(res.items);
+            })
+            .catch((err) => {
+              errors.push(err);
+            }),
+          api
+            .getWebhookReceipts(40)
+            .then((res) => {
+              if (seq === seqRef.current) setReceipts(res.items);
+            })
+            .catch((err) => {
+              errors.push(err);
+            }),
+          api
+            .getWebhookOutage()
+            .then((res) => {
+              if (seq === seqRef.current) setOutageActive(res.outage);
+            })
+            .catch((err) => {
+              errors.push(err);
+            }),
+        );
+      }
+
+      await Promise.allSettled(tasks);
+      if (seq !== seqRef.current) return;
+
+      if (errors.length > 0) {
+        const first = errors[0];
+        setApiError(
+          first instanceof Error ? first.message : "Failed to load one or more Clearline endpoints",
+        );
+      } else {
+        setApiError(null);
+      }
+    },
+    [],
+  );
+
+  const refreshActive = useCallback(async () => {
+    await fetchTabSlice(activeTabRef.current, breakFilterRef.current, true);
+  }, [fetchTabSlice]);
 
   const handleVerify = useCallback(async () => {
+    const verifySeq = ++seqRef.current;
     setVerifying(true);
     try {
       const res = await api.verifyInvariants();
-      setReport(res);
+      if (verifySeq === seqRef.current) {
+        setReport(res);
+        setApiError(null);
+      }
     } catch (err) {
-      setApiError(err instanceof Error ? err.message : "Verification error");
+      if (verifySeq === seqRef.current) {
+        setApiError(err instanceof Error ? err.message : "Verification error");
+      }
     } finally {
       setVerifying(false);
     }
   }, []);
 
   useEffect(() => {
-    void refreshAll();
-    const timer = setInterval(() => {
-      void refreshAll();
-    }, 5000);
-    return () => clearInterval(timer);
-  }, [refreshAll]);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    inFlightRef.current = false;
+
+    const scheduleNext = () => {
+      if (cancelled || document.visibilityState === "hidden") return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        void runCycle(false);
+      }, POLL_INTERVAL_MS);
+    };
+
+    const runCycle = async (force = false) => {
+      if (cancelled || document.visibilityState === "hidden") return;
+      if (inFlightRef.current && !force) return;
+      inFlightRef.current = true;
+      try {
+        await fetchTabSlice(activeTab, breakFilter, !hasTreasuryRef.current);
+      } finally {
+        inFlightRef.current = false;
+        scheduleNext();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      } else if (!inFlightRef.current) {
+        void runCycle(false);
+      }
+    };
+
+    void runCycle(true);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [activeTab, breakFilter, fetchTabSlice]);
 
   return (
     <div className="min-h-screen overflow-x-clip bg-wise-canvas pb-20">
@@ -122,7 +279,7 @@ export default function OperatorConsolePage() {
         drawerOpen={drawerOpen}
         onToggleDrawer={() => setDrawerOpen((v) => !v)}
         cards={cards}
-        onRefreshAll={refreshAll}
+        onRefreshAll={refreshActive}
         onScenarioResult={handleScenarioResult}
         onBanner={notify}
       />
@@ -160,7 +317,7 @@ export default function OperatorConsolePage() {
           <TreasuryPosView
             accounts={accounts}
             cards={cards}
-            onRefresh={refreshAll}
+            onRefresh={refreshActive}
             onNotify={notify}
           />
         )}
@@ -169,7 +326,7 @@ export default function OperatorConsolePage() {
           <LedgerTraceView
             authorizations={authorizations}
             transactions={transactions}
-            onRefresh={refreshAll}
+            onRefresh={refreshActive}
             onNotify={notify}
           />
         )}
@@ -179,7 +336,9 @@ export default function OperatorConsolePage() {
             batches={batches}
             breaks={breaks}
             breaksLoaded={breaksLoaded}
-            onRefresh={refreshAll}
+            statusFilter={breakFilter}
+            onStatusFilterChange={setBreakFilter}
+            onRefresh={refreshActive}
             onNotify={notify}
           />
         )}
@@ -192,7 +351,7 @@ export default function OperatorConsolePage() {
             scenarioResults={scenarioResults}
             activeScenarioId={lastScenarioId}
             onScenarioResult={handleScenarioResult}
-            onRefresh={refreshAll}
+            onRefresh={refreshActive}
             onNotify={notify}
           />
         )}

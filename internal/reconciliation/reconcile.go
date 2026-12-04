@@ -383,6 +383,13 @@ func ReconcileThreeWay(
 
 // ListBreaks lists reconciliation breaks optionally filtered by status.
 func ListBreaks(ctx context.Context, db ledger.DBTX, statusFilter string) ([]BreakItem, error) {
+	return ListBreaksLimited(ctx, db, statusFilter, 0)
+}
+
+// ListBreaksLimited lists reconciliation breaks optionally filtered by one or
+// more comma-separated statuses before applying a row limit so open-break queues
+// are never truncated by newer closed rows.
+func ListBreaksLimited(ctx context.Context, db ledger.DBTX, statusFilter string, limit int) ([]BreakItem, error) {
 	query := `
 		SELECT rb.id, rb.break_code, rb.severity, rb.status, rb.currency,
 		       rb.variance_amount_minor, rb.clearing_record_id, rb.suspense_item_id, si.remaining_amount_minor,
@@ -392,10 +399,23 @@ func ListBreaks(ctx context.Context, db ledger.DBTX, statusFilter string) ([]Bre
 	`
 	var args []any
 	if strings.TrimSpace(statusFilter) != "" {
-		query += ` WHERE rb.status = $1`
-		args = append(args, strings.TrimSpace(statusFilter))
+		rawParts := strings.Split(statusFilter, ",")
+		statuses := make([]string, 0, len(rawParts))
+		for _, p := range rawParts {
+			if s := strings.TrimSpace(p); s != "" {
+				statuses = append(statuses, strings.ToUpper(s))
+			}
+		}
+		if len(statuses) > 0 {
+			args = append(args, statuses)
+			query += ` WHERE rb.status = ANY($` + strconv.Itoa(len(args)) + `)`
+		}
 	}
 	query += ` ORDER BY rb.created_at DESC, rb.id DESC`
+	if limit > 0 {
+		args = append(args, limit)
+		query += ` LIMIT $` + strconv.Itoa(len(args))
+	}
 
 	rows, err := db.Query(ctx, query, args...)
 	if err != nil {

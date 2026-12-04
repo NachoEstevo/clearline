@@ -746,59 +746,33 @@ func lockEligibleOrgPockets(
 		codes = append(codes, opCode, ovdCode)
 	}
 
+	// Lock eligible operating and overdraft accounts in global canonical order
+	// (is_system_account ASC, account_id ASC) in a single DB round trip.
 	rows, err := tx.Query(ctx, `
-		SELECT id, code
-		FROM public.accounts
-		WHERE code = ANY($1)
+		SELECT a.id, a.code, a.status,
+		       ab.currency, ab.normal_balance,
+		       ab.posted_debit_total, ab.posted_credit_total, ab.pending_debit_total
+		FROM public.account_balances ab
+		JOIN public.accounts a ON a.id = ab.account_id
+		WHERE a.code = ANY($1)
+		ORDER BY ab.is_system_account ASC, ab.account_id ASC
+		FOR UPDATE OF ab, a
 	`, codes)
 	if err != nil {
-		return nil, nil, fmt.Errorf("lookup eligible org accounts: %w", err)
+		return nil, nil, fmt.Errorf("lock eligible org pockets: %w", err)
 	}
-	idToCode := make(map[uuid.UUID]string, len(codes))
-	ids := make([]uuid.UUID, 0, len(codes))
-	for rows.Next() {
-		var id uuid.UUID
-		var code string
-		if err := rows.Scan(&id, &code); err != nil {
-			rows.Close()
-			return nil, nil, err
-		}
-		idToCode[id] = code
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, nil, err
-	}
-	rows.Close()
+	defer rows.Close()
 
 	pockets := make(map[ledger.Currency]pocketBalance, len(candidates))
 	overdrafts := make(map[ledger.Currency]ledger.MinorUnits, len(candidates))
-	if len(ids) == 0 {
-		return pockets, overdrafts, nil
-	}
 
-	locked, err := ledger.LockAccounts(ctx, tx, ids)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	bRows, err := tx.Query(ctx, `
-		SELECT account_id, currency, normal_balance, posted_debit_total, posted_credit_total, pending_debit_total
-		FROM public.account_balances
-		WHERE account_id = ANY($1)
-	`, ids)
-	if err != nil {
-		return nil, nil, fmt.Errorf("read locked pocket balances: %w", err)
-	}
-	defer bRows.Close()
-
-	for bRows.Next() {
+	for rows.Next() {
 		var id uuid.UUID
+		var code, status string
 		var ccy ledger.Currency
 		var policy ledger.NormalBalancePolicy
 		var dr, cr, pendingDebit ledger.MinorUnits
-		if err := bRows.Scan(&id, &ccy, &policy, &dr, &cr, &pendingDebit); err != nil {
+		if err := rows.Scan(&id, &code, &status, &ccy, &policy, &dr, &cr, &pendingDebit); err != nil {
 			return nil, nil, err
 		}
 		posted, err := ledger.ComputePostedBalanceChecked(policy, dr, cr)
@@ -810,21 +784,24 @@ func lockEligibleOrgPockets(
 			return nil, nil, err
 		}
 
-		info := codeToInfo[idToCode[id]]
+		info, ok := codeToInfo[code]
+		if !ok {
+			continue
+		}
 		if info.isOverdraft {
 			overdrafts[info.ccy] = posted
 		} else {
 			pockets[info.ccy] = pocketBalance{
 				AccountID:        id,
 				Currency:         ccy,
-				Status:           locked[id].Status,
+				Status:           status,
 				PostedBalance:    posted,
 				PendingDebit:     pendingDebit,
 				AvailableBalance: avail,
 			}
 		}
 	}
-	return pockets, overdrafts, bRows.Err()
+	return pockets, overdrafts, rows.Err()
 }
 
 func loadCanonicalByNetworkID(

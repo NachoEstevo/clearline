@@ -21,6 +21,7 @@ import (
 	"github.com/NachoEstevo/clearline/internal/reconciliation"
 	"github.com/NachoEstevo/clearline/internal/webhooks"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type authRequestDTO struct {
@@ -83,8 +84,17 @@ type resolveBreakDTO struct {
 
 // NewHandler constructs Clearline's HTTP router backed by isolated auth and worker pools.
 func NewHandler(pools *postgres.Pools, logger *slog.Logger) http.Handler {
+	return NewHandlerWithContext(context.Background(), pools, logger)
+}
+
+// NewHandlerWithContext constructs Clearline's HTTP router with a server-lifetime
+// context used to cancel shared background invariant audits on shutdown.
+func NewHandlerWithContext(baseCtx context.Context, pools *postgres.Pools, logger *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	mockReceiver := webhooks.NewMockReceiver(pools.Worker, nil)
+	invCache := newInvariantCache(baseCtx, 15*time.Second, func(ctx context.Context) (ledger.InvariantAuditReport, error) {
+		return ledger.VerifyInvariants(ctx, pools.Worker)
+	})
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -99,27 +109,65 @@ func NewHandler(pools *postgres.Pools, logger *slog.Logger) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "db": "connected"})
 	})
 
-	handleVerifyInvariants := func(w http.ResponseWriter, r *http.Request) {
-		report, err := ledger.VerifyInvariants(r.Context(), pools.Worker)
+	mux.HandleFunc("GET /v1/invariants", func(w http.ResponseWriter, r *http.Request) {
+		report, err := invCache.Get(r.Context())
+		if err != nil {
+			logger.Error("get invariants error", "error", err)
+			writeError(w, http.StatusInternalServerError, "INVARIANT_AUDIT_ERROR", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, report)
+	})
+	mux.HandleFunc("POST /v1/invariants/verify", func(w http.ResponseWriter, r *http.Request) {
+		report, err := invCache.Refresh(r.Context())
 		if err != nil {
 			logger.Error("verify invariants error", "error", err)
 			writeError(w, http.StatusInternalServerError, "INVARIANT_AUDIT_ERROR", err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, report)
-	}
-	mux.HandleFunc("GET /v1/invariants", handleVerifyInvariants)
-	mux.HandleFunc("POST /v1/invariants/verify", handleVerifyInvariants)
+	})
 
 	mux.HandleFunc("GET /v1/accounts", func(w http.ResponseWriter, r *http.Request) {
-		rows, err := pools.Auth.Query(r.Context(), `
-			SELECT a.id, a.code, a.organization_id, a.category, a.normal_balance,
-			       a.currency, a.is_system_account, a.status,
-			       ab.posted_debit_total, ab.posted_credit_total, ab.pending_debit_total, ab.version
-			FROM public.accounts a
-			JOIN public.account_balances ab ON ab.account_id = a.id
-			ORDER BY a.is_system_account ASC, a.code ASC
-		`)
+		limit := parseQueryInt(r, "limit", 0, 2000)
+		orgRaw := strings.TrimSpace(r.URL.Query().Get("organization_id"))
+
+		var (
+			query string
+			args  []any
+		)
+		if orgRaw != "" {
+			orgID, err := uuid.Parse(orgRaw)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "INVALID_ORG_ID", "organization_id must be a valid UUID")
+				return
+			}
+			args = append(args, orgID)
+			query = `
+				SELECT a.id, a.code, a.organization_id, a.category, a.normal_balance,
+				       a.currency, a.is_system_account, a.status,
+				       ab.posted_debit_total, ab.posted_credit_total, ab.pending_debit_total, ab.version
+				FROM public.accounts a
+				JOIN public.account_balances ab ON ab.account_id = a.id
+				WHERE a.organization_id = $1 OR a.is_system_account = TRUE
+				ORDER BY a.is_system_account ASC, a.code ASC
+			`
+		} else {
+			query = `
+				SELECT a.id, a.code, a.organization_id, a.category, a.normal_balance,
+				       a.currency, a.is_system_account, a.status,
+				       ab.posted_debit_total, ab.posted_credit_total, ab.pending_debit_total, ab.version
+				FROM public.accounts a
+				JOIN public.account_balances ab ON ab.account_id = a.id
+				ORDER BY a.is_system_account ASC, a.code ASC
+			`
+		}
+		if limit > 0 {
+			args = append(args, limit)
+			query += ` LIMIT $` + strconv.Itoa(len(args))
+		}
+
+		rows, err := pools.Worker.Query(r.Context(), query, args...)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 			return
@@ -192,14 +240,45 @@ func NewHandler(pools *postgres.Pools, logger *slog.Logger) http.Handler {
 	})
 
 	mux.HandleFunc("GET /v1/cards", func(w http.ResponseWriter, r *http.Request) {
-		rows, err := pools.Auth.Query(r.Context(), `
-			SELECT id, organization_id, cardholder_name, last4,
-			       base_currency, fallback_currencies, limit_currency,
-			       per_tx_limit_minor, daily_limit_minor, monthly_limit_minor,
-			       blocked_mccs, blocked_countries, status, created_at
-			FROM public.cards
-			ORDER BY created_at ASC, id ASC
-		`)
+		limit := parseQueryInt(r, "limit", 0, 2000)
+		orgRaw := strings.TrimSpace(r.URL.Query().Get("organization_id"))
+
+		var (
+			query string
+			args  []any
+		)
+		if orgRaw != "" {
+			orgID, err := uuid.Parse(orgRaw)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "INVALID_ORG_ID", "organization_id must be a valid UUID")
+				return
+			}
+			args = append(args, orgID)
+			query = `
+				SELECT id, organization_id, cardholder_name, last4,
+				       base_currency, fallback_currencies, limit_currency,
+				       per_tx_limit_minor, daily_limit_minor, monthly_limit_minor,
+				       blocked_mccs, blocked_countries, status, created_at
+				FROM public.cards
+				WHERE organization_id = $1
+				ORDER BY created_at ASC, id ASC
+			`
+		} else {
+			query = `
+				SELECT id, organization_id, cardholder_name, last4,
+				       base_currency, fallback_currencies, limit_currency,
+				       per_tx_limit_minor, daily_limit_minor, monthly_limit_minor,
+				       blocked_mccs, blocked_countries, status, created_at
+				FROM public.cards
+				ORDER BY created_at ASC, id ASC
+			`
+		}
+		if limit > 0 {
+			args = append(args, limit)
+			query += ` LIMIT $` + strconv.Itoa(len(args))
+		}
+
+		rows, err := pools.Worker.Query(r.Context(), query, args...)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 			return
@@ -324,7 +403,7 @@ func NewHandler(pools *postgres.Pools, logger *slog.Logger) http.Handler {
 
 	mux.HandleFunc("GET /v1/authorizations", func(w http.ResponseWriter, r *http.Request) {
 		limit := parseQueryInt(r, "limit", 50, 200)
-		rows, err := pools.Auth.Query(r.Context(), `
+		rows, err := pools.Worker.Query(r.Context(), `
 			SELECT id, network, network_auth_id, card_id, merchant_id, mcc, merchant_country,
 			       decision, status, response_code, decline_reason, auth_code,
 			       merchant_amount_minor, merchant_currency,
@@ -420,6 +499,9 @@ func NewHandler(pools *postgres.Pools, logger *slog.Logger) http.Handler {
 	})
 
 	mux.HandleFunc("POST /v1/authorizations", func(w http.ResponseWriter, r *http.Request) {
+		authCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+
 		idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 		if idemKey == "" {
 			writeError(w, http.StatusBadRequest, "MISSING_IDEMPOTENCY_KEY", "Idempotency-Key header is required")
@@ -443,7 +525,7 @@ func NewHandler(pools *postgres.Pools, logger *slog.Logger) http.Handler {
 			return
 		}
 
-		res, err := authorization.Authorize(r.Context(), pools.Auth, authorization.AuthRequest{
+		res, err := authorization.Authorize(authCtx, pools.Auth, authorization.AuthRequest{
 			HTTPIdempotencyKey: idemKey,
 			Network:            body.Network,
 			NetworkAuthID:      body.NetworkAuthID,
@@ -455,7 +537,10 @@ func NewHandler(pools *postgres.Pools, logger *slog.Logger) http.Handler {
 			MerchantCurrency:   ledger.Currency(body.MerchantCurrency),
 		})
 		if err != nil {
+			var pgErr *pgconn.PgError
 			switch {
+			case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "57014")):
+				writeError(w, http.StatusServiceUnavailable, "AUTH_TIMEOUT", "authorization deadline exceeded")
 			case errors.Is(err, authorization.ErrIdempotencyInFlight):
 				w.Header().Set("Retry-After", "1")
 				writeError(w, http.StatusConflict, "IDEMPOTENCY_IN_FLIGHT", err.Error())
@@ -556,7 +641,7 @@ func NewHandler(pools *postgres.Pools, logger *slog.Logger) http.Handler {
 
 	mux.HandleFunc("GET /v1/ledger/transactions", func(w http.ResponseWriter, r *http.Request) {
 		limit := parseQueryInt(r, "limit", 30, 100)
-		rows, err := pools.Auth.Query(r.Context(), `
+		rows, err := pools.Worker.Query(r.Context(), `
 			SELECT id, idempotency_key, transaction_type, reference_type, reference_id,
 			       metadata, sealed, reverses_transaction_id, posted_at
 			FROM public.ledger_transactions
@@ -631,7 +716,7 @@ func NewHandler(pools *postgres.Pools, logger *slog.Logger) http.Handler {
 		}
 
 		if len(txIDs) > 0 {
-			legRows, err := pools.Auth.Query(r.Context(), `
+			legRows, err := pools.Worker.Query(r.Context(), `
 				SELECT le.transaction_id, le.account_id, a.code, le.currency, le.direction, le.amount
 				FROM public.ledger_entries le
 				JOIN public.accounts a ON a.id = le.account_id
@@ -696,7 +781,7 @@ func NewHandler(pools *postgres.Pools, logger *slog.Logger) http.Handler {
 	})
 
 	mux.HandleFunc("GET /v1/clearing/batches", func(w http.ResponseWriter, r *http.Request) {
-		rows, err := pools.Auth.Query(r.Context(), `
+		rows, err := pools.Worker.Query(r.Context(), `
 			SELECT cb.id, cb.batch_id, cb.network, cb.settlement_date, cb.settlement_currency,
 			       cb.record_count, cb.declared_net_settlement_minor, cb.posted_net_settlement_minor,
 			       cb.excluded_net_settlement_minor, cb.status, cb.finalized_at, cb.created_at
@@ -787,7 +872,8 @@ func NewHandler(pools *postgres.Pools, logger *slog.Logger) http.Handler {
 
 	mux.HandleFunc("GET /v1/reconciliation/breaks", func(w http.ResponseWriter, r *http.Request) {
 		statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
-		items, err := reconciliation.ListBreaks(r.Context(), pools.Auth, statusFilter)
+		limit := parseQueryInt(r, "limit", 0, 2000)
+		items, err := reconciliation.ListBreaksLimited(r.Context(), pools.Worker, statusFilter, limit)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 			return
@@ -856,7 +942,7 @@ func NewHandler(pools *postgres.Pools, logger *slog.Logger) http.Handler {
 
 	mux.HandleFunc("GET /v1/webhooks/deliveries", func(w http.ResponseWriter, r *http.Request) {
 		limit := parseQueryInt(r, "limit", 50, 200)
-		items, err := webhooks.ListDeliveries(r.Context(), pools.Auth, limit)
+		items, err := webhooks.ListDeliveries(r.Context(), pools.Worker, limit)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 			return
@@ -900,7 +986,7 @@ func NewHandler(pools *postgres.Pools, logger *slog.Logger) http.Handler {
 
 	mux.HandleFunc("GET /v1/webhooks/receipts", func(w http.ResponseWriter, r *http.Request) {
 		limit := parseQueryInt(r, "limit", 50, 200)
-		items, err := webhooks.ListMockReceipts(r.Context(), pools.Auth, limit)
+		items, err := webhooks.ListMockReceipts(r.Context(), pools.Worker, limit)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 			return
