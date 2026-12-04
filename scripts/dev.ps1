@@ -4,12 +4,13 @@
 .EXAMPLE
   .\scripts\dev.ps1 up
   .\scripts\dev.ps1 check
-  .\scripts\dev.ps1 lab
+  .\scripts\dev.ps1 seed
+  .\scripts\dev.ps1 audit
 #>
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('up', 'down', 'build', 'vet', 'test', 'check', 'lab', 'api', 'worker')]
+    [ValidateSet('up', 'down', 'build', 'vet', 'test', 'check', 'lab', 'seed', 'audit', 'api', 'worker')]
     [string] $Task = 'check'
 )
 
@@ -28,24 +29,37 @@ function Resolve-GoExe {
     throw 'Go executable not found. Install Go or add go.exe to PATH.'
 }
 
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory)] [string] $Exe,
+        [Parameter(Mandatory)] [string[]] $CmdArgs
+    )
+    & $Exe @CmdArgs
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+}
+
 $repoRoot = Split-Path $PSScriptRoot -Parent
 Push-Location $repoRoot
 try {
     switch ($Task) {
-        'up'     { docker compose up -d --wait }
-        'down'   { docker compose down }
-        'build'  { & (Resolve-GoExe) build ./... }
-        'vet'    { & (Resolve-GoExe) vet ./... }
-        'test'   { & (Resolve-GoExe) test ./... }
+        'up'     { Invoke-Checked 'docker' @('compose', 'up', '-d', '--wait') }
+        'down'   { Invoke-Checked 'docker' @('compose', 'down') }
+        'build'  { Invoke-Checked (Resolve-GoExe) @('build', './...') }
+        'vet'    { Invoke-Checked (Resolve-GoExe) @('vet', './...') }
+        'test'   { Invoke-Checked (Resolve-GoExe) @('test', './...') }
         'check'  {
             $go = Resolve-GoExe
-            & $go vet ./...
-            & $go build ./...
-            & $go test ./...
+            Invoke-Checked $go @('vet', './...')
+            Invoke-Checked $go @('build', './...')
+            Invoke-Checked $go @('test', './...')
         }
-        'lab'    { & (Resolve-GoExe) run ./cmd/lab list }
-        'api'    { & (Resolve-GoExe) run ./cmd/issuer api }
-        'worker' { & (Resolve-GoExe) run ./cmd/issuer worker }
+        'lab'    { Invoke-Checked (Resolve-GoExe) @('run', './cmd/lab', 'list') }
+        'seed'   { Invoke-Checked (Resolve-GoExe) @('run', './cmd/lab', 'seed') }
+        'audit'  { Invoke-Checked (Resolve-GoExe) @('run', './cmd/lab', 'invariant-audit') }
+        'api'    { Invoke-Checked (Resolve-GoExe) @('run', './cmd/issuer', 'api') }
+        'worker' { Invoke-Checked (Resolve-GoExe) @('run', './cmd/issuer', 'worker') }
     }
 } finally {
     Pop-Location

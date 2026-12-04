@@ -1,4 +1,4 @@
-.PHONY: up down build vet test lab api worker
+.PHONY: up down build vet test lab seed audit api worker
 
 up:
 	docker compose up -d --wait
@@ -17,6 +17,12 @@ test:
 
 lab:
 	go run ./cmd/lab list
+
+seed:
+	go run ./cmd/lab seed
+
+audit:
+	go run ./cmd/lab invariant-audit
 
 api:
 	go run ./cmd/issuer api
