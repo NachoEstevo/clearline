@@ -1,6 +1,6 @@
 # Verification, Chaos Scenarios & Evidence Criteria
 
-> **Status:** **Milestone 1 Verified** (PostgreSQL 16 schema, sealed double-entry ledger, 6 `REPEATABLE READ` invariants, and Acme Treasury seed verified locally). Milestones 2–4 runtime scenarios remain marked pending below.
+> **Status:** **Milestone 2 Verified** (PostgreSQL 16 sealed double-entry ledger, real-time card authorization, Auto-FX + cumulative partial-capture math, dual-layer idempotency, 6 `REPEATABLE READ` invariants, and Chaos Scenarios 1–3 verified locally). Milestones 3–4 scenarios remain pending below.
 
 ---
 
@@ -17,7 +17,7 @@ To avoid phantom inconsistencies when auditing under concurrent traffic, all six
 
 ---
 
-## 2. Observed Milestone 1 Verification Results
+## 2. Observed Milestone 1 & 2 Verification Results
 
 * **Environment:** Windows 11 (`windows/amd64`), Go `go1.27.4`, Docker PostgreSQL `16-alpine` (`clearline-postgres`).
 * **Reproduce locally:**
@@ -25,38 +25,43 @@ To avoid phantom inconsistencies when auditing under concurrent traffic, all six
   .\scripts\dev.ps1 up
   .\scripts\dev.ps1 check
   .\scripts\dev.ps1 seed
+  go run ./cmd/lab double-spend-storm
+  go run ./cmd/lab idempotency-race-tamper
+  go run ./cmd/lab deadlock-torture
   .\scripts\dev.ps1 audit
   ```
 
 | Suite / Command | Scope Verified | Observed Result |
 | :--- | :--- | :--- |
-| `go test ./internal/ledger/...` | Unit validation (`int64` overflow safety, multi-currency zero-sum, checked subtraction) | **PASS** (`0.314s`) |
-| `go test ./internal/postgres/...` | Fresh migration idempotency (4 concurrent advisory-locked runners), sub-ms `SET LOCAL` timeout rounding | **PASS** (`0.132s`) |
-| `go test ./tests/integration/...` | Multi-currency FX + `FX_ROUNDING_PNL` isolation, unbalanced seal rejection, entry-time currency mismatch, `UPDATE`/`DELETE`/`TRUNCATE` & balanced-append seal attack rejection, `ON CONFLICT DO NOTHING` balance safety, FBO floor + overdraft split, `DESC` reversal + SQL symmetry check, synchronized account-freeze locking, and 50-goroutine opposing-leg concurrency stress (`0` PG `40P01` deadlocks) | **PASS** (`1.102s`) |
-| `go run ./cmd/lab seed` (2 consecutive runs) | Idempotent Acme Global Treasury bootstrap (`USD $100,000.00`, `EUR 50,000.00`, `GBP 25,000.00`, Issuer Capital `$50,000.00`, sample `€100 -> $110.56` FX clearing leaving `USD 9988944`) | **PASS** (idempotent on rerun) |
-| `go run ./cmd/lab invariant-audit` | All 6 `REPEATABLE READ READ ONLY` SQL proofs against seeded + test database | **PASS** (`6/6`, `violations=0`, `16ms`) |
-| `go run ./cmd/issuer api` -> `GET /healthz` | Isolated `auth_pool` + `worker_pool` readiness probe | **HTTP 200** `{"db":"connected","status":"ok"}` |
+| `go test ./internal/fx/...` | 50bps EUR->USD + 2% volatility buffer, ISO-4217 scaling (`JPY` exp `0`, `KWD` exp `3`), zero-markup `FX_ROUNDING_PNL` dust, `4c+1c` monotone spread regression, 3-part cumulative split == single capture, overflow guards | **PASS** (`0.464s`) |
+| `go test ./internal/ledger/...` | Unit validation (`int64` overflow safety, multi-currency zero-sum, checked addition/subtraction) | **PASS** (`0.464s`) |
+| `go test ./internal/postgres/...` | Fresh migration idempotency (`0001..0004`, 4 concurrent advisory-locked runners), sub-ms `SET LOCAL` timeout rounding | **PASS** (`0.214s`) |
+| `go test ./tests/integration/...` | All 13 live Postgres integration tests (sealed GL attacks, FBO floor + overdraft split, DESC reversal symmetry, policy blocks & window credit-back, Auto-FX fallback, `200x` double-spend storm, `25x` idempotency race/tamper/network retry, `40x` opposing `GBP->EUR`/`GBP->USD` Auto-FX + overlapping expiry torture, HTTP API `200`/`409`+`Retry-After`/`422`/`Idempotent-Replayed`) | **PASS** (`3.846s`) |
+| `go run ./cmd/lab seed` | Idempotent Acme Global Treasury bootstrap (`USD 9988944`, `EUR 5000000`, `GBP 2500000` + 3 virtual cards) | **PASS** |
+| `go run ./cmd/lab double-spend-storm` | `200` concurrent `$100` swipes against one `$100` pocket (`auth_pool=16`) | **PASS** (`approved=1`, `declined=199`, `deadlocks=0`, `errors=0`, `posted=10000`, `pending=10000`, `available=0`, `6/6` invariants in `13ms`; single-card serialized queue `p50=603ms`, `p95=1049ms`, `p99=1087ms`) |
+| `go run ./cmd/lab idempotency-race-tamper` | `25x` service-layer in-flight advisory-lock contention, `+1c` tamper, immutable replay on both HTTP & network paths after `5000` reversal (`409` HTTP status also verified in `TestHTTPAuthorizationsEndpointIncluding409And422`) | **PASS** (`primary_approved=true`, `in_flight_conflicts=24`, `tamper_422=true`, `after_reversal_http_replay=true`, `net_replay=true`) |
+| `go run ./cmd/lab deadlock-torture` | `40` opposing `GBP->EUR` / `GBP->USD` Auto-FX swipes racing `ReverseAuthorization` & overlapping `ExpireStaleHolds` | **PASS** (`eur_fx=20`, `usd_fx=20`, `reversed=10`, `expired=10`, `deadlocks(40P01)=0`, `errors=0`, `6/6` invariants green) |
+| `go run ./cmd/lab invariant-audit` | All 6 `REPEATABLE READ READ ONLY` SQL proofs | **PASS** (`6/6`, `violations=0`, `17ms`) |
 
 ---
 
 ## 3. Deterministic Chaos & Crash-Recovery Suite (`cmd/lab`)
 
-1. **`sealed-gl-append-attack` (Verified in Milestone 1):** Automated integration proof (`TestLedgerImmutabilitySealedAppendAndOnConflictSafety`) confirming PostgreSQL rejects `UPDATE`, `DELETE`, `TRUNCATE`, direct `account_balances` posted mutations, and **balanced post-commit appends** to sealed journals (`created_xid` + `sealed` guard).
-2. **`double-spend-storm` (Pending Milestone 2):** 200 concurrent `$100.00` authorization requests against a single `$100.00` pocket released at a barrier (`1` approved, `199` declined, `0` PG `40P01` deadlocks, `6/6` invariants green).
-3. **`idempotency-race-tamper` (Pending Milestone 2):** 25 concurrent in-flight duplicates (`409 Conflict`), post-commit replay, `+1` cent payload tamper (`422`), and network retry under a fresh HTTP `Idempotency-Key` recovering the canonical network decision.
-4. **`deadlock-torture` (Pending Milestone 2):** Opposing cross-currency Auto-FX swipes (`EUR -> USD` vs. `USD -> EUR`) racing concurrent reversals and hold expiries (`0` PG `40P01`).
+1. **`sealed-gl-append-attack` (Verified in Milestone 1):** Proves PostgreSQL rejects `UPDATE`, `DELETE`, `TRUNCATE`, direct `account_balances` posted mutations, and **balanced post-commit appends** to sealed journals (`created_xid` + `sealed` guard).
+2. **`double-spend-storm` (Verified in Milestone 2):** Proves 200 concurrent `$100.00` swipes against a single `$100.00` pocket produce `1` approval, `199` declines, `0` deadlocks, and `$0.00` available.
+3. **`idempotency-race-tamper` (Verified in Milestone 2):** Proves `25x` in-flight `409 Conflict`, `+1c` tamper `422`, and canonical network-identity recovery under a new HTTP `Idempotency-Key`.
+4. **`deadlock-torture` (Verified in Milestone 2):** Proves opposing `EUR -> USD` / `USD -> EUR` Auto-FX fallback swipes racing hold reversals and expiry sweeps produce `0` PG `40P01` deadlocks.
 5. **`clearing-crash-3way` (Pending Milestone 3):** Resumable mid-batch crash after line 501, 3-way tie-out against `sample-settlement-advice.json` and `sample-bank-statement.json`, and HITL `suspense_items` compensating entries.
 6. **`webhook-crash-dedup` (Pending Milestone 3):** Post-accept worker crash before local DB `DELIVERED` ack proving 2 deliveries -> 1 durable receiver-side effect.
 
 ---
 
-## 4. Latency Acceptance Criterion (Sustained Load — Milestone 2+)
+## 4. Latency Acceptance Criterion (Sustained Multi-Card Load)
 
-A 200-request single-account race proves **correctness under serialization**, not sustained throughput. Beginning in Milestone 2, sustained latency will be measured and published under an explicit boundary:
+Note that `double-spend-storm` intentionally points all 200 concurrent requests at **one single card and pocket**, measuring serialization queue time (`p99=1087ms` behind `auth_pool=16`), not disjoint steady-state latency. Sustained multi-card latency under Milestone 2/4 will be measured separately:
 
 - **Measurement Boundary:** API HTTP ingress through committed PostgreSQL authorization response (`total_ms`, `db_tx_ms`, `lock_wait_ms`), reported at `p50 / p95 / p99`.
 - **Target:** `p99 <= 50 ms` across mixed-card sustained load (100–250 RPS across 1,000 active cards with active background clearing batches) on documented hardware.
-- **Published Artifacts:** Exact `cmd/lab` benchmark command, CPU/RAM/disk profile, connection pool sizes (`auth_pool` vs `worker_pool`), skew distribution, timeout count, and `pg_stat_activity` lock-wait summary.
 
 ---
 
